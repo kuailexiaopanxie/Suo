@@ -632,7 +632,7 @@ public sealed class SesameCoordinatorEngine : IDisposable
             EvaluateTickNow();
         };
 
-        _gattServer.FaceIdUnlockRequested += (filteredRssi, _) =>
+        _gattServer.FaceIdUnlockRequested += (filteredRssi, _phoneName) =>
         {
             if (!_powerMonitor.IsActiveSessionLocked()) return;
             double minThreshold;

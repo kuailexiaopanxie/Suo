@@ -274,7 +274,7 @@ public partial class SettingsWindow : Window
     {
         using var gen = new QRCodeGenerator();
         using var data = gen.CreateQrCode(content, QRCodeGenerator.ECCLevel.M);
-        var pngQr = new PngByteQRCode(data);
+        using var pngQr = new PngByteQRCode(data);
         byte[] bytes = pngQr.GetGraphic(8);
         using var ms = new MemoryStream(bytes);
         var bmp = new BitmapImage();

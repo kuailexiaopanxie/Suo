@@ -152,7 +152,7 @@ public sealed class SesameBackendClient : IDisposable
 
     private void StartServicePoller()
     {
-        _servicePollTimer = new System.Threading.Timer(_ => _ = PollServiceTickAsync(), null, 1000, 2000);
+        _servicePollTimer = new System.Threading.Timer(state => { _ = PollServiceTickAsync(); }, null, 1000, 2000);
     }
 
     private void UpdateServicePollCadence()

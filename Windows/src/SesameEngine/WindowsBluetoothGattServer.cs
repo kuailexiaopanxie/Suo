@@ -482,7 +482,7 @@ public sealed class WindowsBluetoothGattServer : IDisposable
 
         _challengeTimer?.Dispose();
         _currentIntervalMs = desiredMs;
-        _challengeTimer = new Timer(_ => _ = BroadcastFreshChallengeAsync(), null, 300, desiredMs);
+        _challengeTimer = new Timer(state => { _ = BroadcastFreshChallengeAsync(); }, null, 300, desiredMs);
     }
 
     private void StopAdvertisingAndTimers()

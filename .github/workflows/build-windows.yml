@@ -47,7 +47,8 @@ jobs:
 
       - name: Build solution & run SesameCore unit tests
         run: |
-          dotnet test Windows\Sesame.sln -c Release --verbosity normal
+          dotnet build Windows\Sesame.sln -c Release
+          dotnet test Windows\Sesame.sln -c Release --no-build --verbosity normal
 
       - name: Build native C++ ICredentialProviderV2 DLL (x64 Release)
         run: |
@@ -59,6 +60,7 @@ jobs:
             -c Release -r win-x64 --self-contained true `
             -p:PublishSingleFile=true `
             -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:IncludeAllContentForSelfExtract=true `
             -p:EnableCompressionInSingleFile=true `
             -p:DebugType=None `
             -p:DebugSymbols=false `
@@ -70,6 +72,7 @@ jobs:
             -c Release -r win-x64 --self-contained true `
             -p:PublishSingleFile=true `
             -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:IncludeAllContentForSelfExtract=true `
             -p:EnableCompressionInSingleFile=true `
             -p:DebugType=None `
             -p:DebugSymbols=false `
