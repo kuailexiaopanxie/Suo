@@ -1,0 +1,4 @@
+LIBRARY SesameCredProvider
+EXPORTS
+    DllCanUnloadNow PRIVATE
+    DllGetClassObject PRIVATE

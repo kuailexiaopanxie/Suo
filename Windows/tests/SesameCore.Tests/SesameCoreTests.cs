@@ -1,0 +1,187 @@
+using SesameCore;
+using Xunit;
+
+namespace SesameCore.Tests;
+
+public sealed class SesameCoreTests
+{
+    [Fact]
+    public void QrPairingPayload_EncodesDecodesAndEnforcesExpiry()
+    {
+        var secret = SuoCryptoAuth.GenerateSharedSecret();
+        var now = DateTimeOffset.FromUnixTimeSeconds(1_750_000_000);
+        var payload = new QrPairingPayload(
+            macId: "WIN-SESAME-001",
+            macName: "ThinkPad X1",
+            secret: secret,
+            validForSeconds: 180,
+            now: now);
+
+        var encoded = payload.EncodeQrString();
+        var decoded = QrPairingPayload.Decode(encoded);
+
+        Assert.NotNull(decoded);
+        Assert.Equal("WIN-SESAME-001", decoded!.MacId);
+        Assert.Equal("ThinkPad X1", decoded.MacName);
+        Assert.Equal(secret, decoded.SecretBytes);
+        Assert.False(decoded.IsExpired(now.AddSeconds(60)));
+        Assert.True(decoded.IsExpired(now.AddSeconds(200)));
+    }
+
+    [Fact]
+    public void HmacChallengeResponse_SignsVerifiesAndClassifiesFailures()
+    {
+        var secret = SuoCryptoAuth.GenerateSharedSecret();
+        var wrongSecret = SuoCryptoAuth.GenerateSharedSecret();
+        const string deviceId = "WIN-DEVICE-1234";
+        var challenge = new ChallengePacket(ChallengeFlags.HighFrequencyMode, sequence: 42);
+
+        var encodedChallenge = challenge.Encode();
+        Assert.Equal(22, encodedChallenge.Length);
+        Assert.Equal(challenge, ChallengePacket.Decode(encodedChallenge));
+
+        var signed = SuoCryptoAuth.SignResponse(
+            challenge,
+            rssi: -54,
+            flags: ResponseFlags.Heartbeat | ResponseFlags.FaceIdUnlockApproved,
+            phoneName: "小螃蟹",
+            macId: deviceId,
+            secret: secret);
+
+        var ok = SuoCryptoAuth.VerifyResponseDetailed(signed, [challenge], deviceId, secret);
+        Assert.True(ok.IsSuccess);
+        Assert.Equal(-54, ok.Verified!.Rssi);
+        Assert.Equal("小螃蟹", ok.Verified.PhoneName);
+        Assert.True(ok.Verified.Flags.HasFlag(ResponseFlags.FaceIdUnlockApproved));
+
+        // Tampered RSSI fails HMAC signature
+        var tampered = (byte[])signed.Clone();
+        tampered[2] = unchecked((byte)(sbyte)-35);
+        var tamperedRes = SuoCryptoAuth.VerifyResponseDetailed(tampered, [challenge], deviceId, secret);
+        Assert.Equal(ResponseVerificationFailure.InvalidSignature, tamperedRes.Failure);
+
+        // Wrong secret fails HMAC signature
+        var wrongSecretRes = SuoCryptoAuth.VerifyResponseDetailed(signed, [challenge], deviceId, wrongSecret);
+        Assert.Equal(ResponseVerificationFailure.InvalidSignature, wrongSecretRes.Failure);
+
+        // Replayed / expired challenge fails anti-replay
+        var nextChallenge = new ChallengePacket(ChallengeFlags.None, sequence: 43);
+        var replayRes = SuoCryptoAuth.VerifyResponseDetailed(signed, [nextChallenge], deviceId, secret);
+        Assert.Equal(ResponseVerificationFailure.ChallengeMismatchOrReplayed, replayRes.Failure);
+
+        // Malformed packet
+        var malformedRes = SuoCryptoAuth.VerifyResponseDetailed([1, 2, 3], [challenge], deviceId, secret);
+        Assert.Equal(ResponseVerificationFailure.MalformedPacket, malformedRes.Failure);
+    }
+
+    [Fact]
+    public void RssiFilter_RejectsSentinelsSmoothsSpikesAndTracksMeters()
+    {
+        var filter = new RssiFilter(medianWindowSize: 3, windowMaxAgeSeconds: 2.5);
+        var t0 = DateTimeOffset.FromUnixTimeSeconds(10_000);
+
+        Assert.Null(filter.Process(127, timestamp: t0));
+        Assert.Null(filter.Process(0, timestamp: t0));
+        Assert.Null(filter.Process(-130, timestamp: t0));
+
+        filter.Process(-56, timestamp: t0);
+        filter.Process(-55, timestamp: t0.AddSeconds(0.25));
+        var afterSpike = filter.Process(-92, timestamp: t0.AddSeconds(0.50));
+        Assert.NotNull(afterSpike);
+        Assert.True(afterSpike > -60.0);
+
+        filter.Process(-75, timestamp: t0.AddSeconds(0.75));
+        var afterWalk = filter.Process(-78, timestamp: t0.AddSeconds(1.00));
+        Assert.NotNull(afterWalk);
+        Assert.True(afterWalk <= -71.0);
+
+        Assert.InRange(RssiFilter.ReferenceMeters(-50.0, -50.0), 0.35, 0.45);
+        Assert.InRange(RssiFilter.ReferenceMeters(-61.0, -50.0), 0.95, 1.05);
+        Assert.InRange(RssiFilter.ReferenceMeters(-68.0, -50.0), 2.95, 3.05);
+        Assert.InRange(RssiFilter.ReferenceMeters(-76.0, -50.0), 4.95, 5.05);
+    }
+
+    [Fact]
+    public void PresetsAndRealWorldCalibration_PreserveHysteresis()
+    {
+        var config = new ProximityConfig { CalibratedNearRssi = -48.0 };
+        config.ApplyDistancePreset(DistancePreset.Near);
+        Assert.Equal(-59.0, config.LockThresholdRssi);
+        Assert.Equal(-51.0, config.UnlockThresholdRssi);
+
+        config.ApplyDistancePreset(DistancePreset.Medium);
+        Assert.Equal(-66.0, config.LockThresholdRssi);
+        Assert.Equal(-57.0, config.UnlockThresholdRssi);
+
+        config.ApplyDistancePreset(DistancePreset.Far);
+        Assert.Equal(-74.0, config.LockThresholdRssi);
+        Assert.Equal(-64.0, config.UnlockThresholdRssi);
+
+        config.ApplyRealWorldCalibration(-46.0, -72.0);
+        Assert.Equal(DistancePreset.CustomCalibrated, config.DistancePreset);
+        Assert.True(config.UnlockThresholdRssi - config.LockThresholdRssi >= 8.0);
+    }
+
+    [Fact]
+    public void StateMachine_ParallelHidUnknownBluetoothMeetingGuardAndCircuitBreaker()
+    {
+        var fsm = new ProximityStateMachine(maxUnlockAttempts: 2, unlockRetryIntervalSeconds: 3.0);
+        var t0 = DateTimeOffset.FromUnixTimeSeconds(20_000);
+        var cfg = new ProximityConfig
+        {
+            IsMonitoringEnabled = true,
+            HasCompanionSecret = true,
+            UnlockThresholdRssi = -59,
+            LockThresholdRssi = -68,
+            LeaveConfirmSeconds = 3.0,
+            HidActiveSuppressionSeconds = 1.5,
+            UnlockConfirmSeconds = 0.4,
+            EnableMeetingProtection = true,
+            ClearPasswordOnCircuitBreak = true,
+            OnlyUnlockAutoLockedSession = false
+        };
+
+        // Unknown BT prevents false lock
+        var btAct = fsm.EvaluateTick(t0, -90, t0.AddSeconds(-20), false, 30, false,
+            BluetoothHealthReason.PoweredOff, null, true, cfg);
+        Assert.Equal(ProximityAction.None, btAct);
+        Assert.Equal(ProximityStateKind.UnknownBluetooth, fsm.State.Kind);
+
+        // Meeting protection pauses auto-lock
+        var meetAct = fsm.EvaluateTick(t0.AddSeconds(2), -90, t0.AddSeconds(-20), false, 30, false,
+            BluetoothHealthReason.None, "TencentMeeting", true, cfg);
+        Assert.Equal(ProximityAction.None, meetAct);
+        Assert.Equal(ProximityStateKind.PausedActiveMeetingOrFullscreen, fsm.State.Kind);
+
+        // Normal seated -> walking away while typing -> locks immediately once typing stops
+        fsm.EvaluateTick(t0.AddSeconds(5), -48, t0.AddSeconds(5), false, 0.2, false,
+            BluetoothHealthReason.None, null, false, cfg);
+        Assert.Equal(ProximityStateKind.UnlockedNear, fsm.State.Kind);
+
+        for (int s = 6; s <= 9; s++)
+        {
+            var a = fsm.EvaluateTick(t0.AddSeconds(s), -76, t0.AddSeconds(s), false, 0.2, false,
+                BluetoothHealthReason.None, null, false, cfg);
+            Assert.Equal(ProximityAction.None, a);
+        }
+
+        var lockAct = fsm.EvaluateTick(t0.AddSeconds(10), -76, t0.AddSeconds(10), false, 2.0, false,
+            BluetoothHealthReason.None, null, false, cfg);
+        Assert.Equal(ProximityAction.LockScreen, lockAct);
+        Assert.Equal(ProximityStateKind.LockedAway, fsm.State.Kind);
+
+        // Return to desk -> 2 failed unlock attempts -> triggers password wipe
+        fsm.EvaluateTick(t0.AddSeconds(11), -48, t0.AddSeconds(11), true, 10, false,
+            BluetoothHealthReason.None, null, false, cfg);
+        Assert.Equal(ProximityAction.WakeAndUnlock,
+            fsm.EvaluateTick(t0.AddSeconds(11.6), -48, t0.AddSeconds(11.6), true, 10, false,
+                BluetoothHealthReason.None, null, false, cfg));
+        Assert.Equal(ProximityAction.WakeAndUnlock,
+            fsm.EvaluateTick(t0.AddSeconds(15.0), -48, t0.AddSeconds(15.0), true, 10, false,
+                BluetoothHealthReason.None, null, false, cfg));
+        Assert.Equal(ProximityAction.ClearStoredPasswordDueToFailures,
+            fsm.EvaluateTick(t0.AddSeconds(18.5), -48, t0.AddSeconds(18.5), true, 10, false,
+                BluetoothHealthReason.None, null, false, cfg));
+        Assert.Equal(ProximityStateKind.CircuitBroken, fsm.State.Kind);
+    }
+}

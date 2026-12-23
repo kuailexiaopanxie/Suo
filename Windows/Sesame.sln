@@ -1,0 +1,45 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "SesameCore", "src\SesameCore\SesameCore.csproj", "{A3D41C20-7F91-4B18-A4E0-1B92C6D70001}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "SesameEngine", "src\SesameEngine\SesameEngine.csproj", "{A3D41C20-7F91-4B18-A4E0-1B92C6D70002}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "SesameService", "src\SesameService\SesameService.csproj", "{A3D41C20-7F91-4B18-A4E0-1B92C6D70003}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "SesameApp", "src\SesameApp\SesameApp.csproj", "{A3D41C20-7F91-4B18-A4E0-1B92C6D70004}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "SesameCore.Tests", "tests\SesameCore.Tests\SesameCore.Tests.csproj", "{A3D41C20-7F91-4B18-A4E0-1B92C6D70005}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70001}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70001}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70001}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70001}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70002}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70002}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70002}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70002}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70003}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70003}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70003}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70003}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70004}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70004}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70004}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70004}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70005}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70005}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70005}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A3D41C20-7F91-4B18-A4E0-1B92C6D70005}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal

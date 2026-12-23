@@ -1,0 +1,113 @@
+name: Build Windows OpenSesame (Mode A & Mode B)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "Windows/**"
+      - "Resources/MacIconSource.jpg"
+      - ".github/workflows/build-windows.yml"
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "Windows/**"
+      - ".github/workflows/build-windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup MSBuild (Visual Studio C++ v143)
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Ensure Windows Brand AppIcon.ico
+        run: |
+          if (-not (Test-Path "Windows\src\SesameApp\Assets\AppIcon.ico")) {
+            & "Windows\scripts\generate_ico.ps1"
+          }
+
+      - name: Build solution & run SesameCore unit tests
+        run: |
+          dotnet test Windows\Sesame.sln -c Release --verbosity normal
+
+      - name: Build native C++ ICredentialProviderV2 DLL (x64 Release)
+        run: |
+          msbuild Windows\src\SesameCredProvider\SesameCredProvider.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+
+      - name: Publish self-contained SesameApp.exe (Mode B + Tray UI)
+        run: |
+          dotnet publish Windows\src\SesameApp\SesameApp.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=None `
+            -p:DebugSymbols=false `
+            -o Windows\dist\publish_app
+
+      - name: Publish self-contained SesameService.exe (Mode A Session-0 Service)
+        run: |
+          dotnet publish Windows\src\SesameService\SesameService.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=None `
+            -p:DebugSymbols=false `
+            -o Windows\dist\publish_service
+
+      - name: Package OpenSesame-Windows-x64.zip
+        run: |
+          $stage = "Windows\dist\OpenSesame-Windows-x64"
+          New-Item -ItemType Directory -Path "$stage\ModeA_Components" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$stage\scripts" -Force | Out-Null
+
+          Copy-Item "Windows\dist\publish_app\SesameApp.exe" "$stage\SesameApp.exe" -Force
+          Copy-Item "Windows\dist\publish_service\SesameService.exe" "$stage\ModeA_Components\SesameService.exe" -Force
+          Copy-Item "Windows\src\SesameCredProvider\bin\x64\Release\SesameCredProvider.dll" "$stage\ModeA_Components\SesameCredProvider.dll" -Force
+          Copy-Item "Windows\scripts\Install-ModeA-Admin.bat" "$stage\Install-ModeA-Admin.bat" -Force
+          Copy-Item "Windows\scripts\Uninstall-ModeA-Admin.bat" "$stage\Uninstall-ModeA-Admin.bat" -Force
+          Copy-Item "Windows\scripts\install_mode_a.ps1" "$stage\scripts\install_mode_a.ps1" -Force
+          Copy-Item "Windows\scripts\uninstall_mode_a.ps1" "$stage\scripts\uninstall_mode_a.ps1" -Force
+          Copy-Item "Windows\README.md" "$stage\README.md" -Force
+
+          Compress-Archive -Path "$stage\*" -DestinationPath "Windows\dist\OpenSesame-Windows-x64.zip" -Force
+          $hash = (Get-FileHash -Path "Windows\dist\OpenSesame-Windows-x64.zip" -Algorithm SHA256).Hash
+          Set-Content -Path "Windows\dist\SHA256SUMS.txt" -Value "$hash  OpenSesame-Windows-x64.zip"
+          Write-Host "Packaged OpenSesame-Windows-x64.zip (SHA-256: $hash)"
+
+      - name: Upload OpenSesame-Windows-x64.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenSesame-Windows-x64
+          path: |
+            Windows/dist/OpenSesame-Windows-x64.zip
+            Windows/dist/SHA256SUMS.txt
+          retention-days: 90
+
+      - name: Attach zip to GitHub Release on v* tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Windows/dist/OpenSesame-Windows-x64.zip
+            Windows/dist/SHA256SUMS.txt

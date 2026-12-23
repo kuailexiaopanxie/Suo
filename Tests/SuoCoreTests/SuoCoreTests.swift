@@ -1,0 +1,234 @@
+import Foundation
+import Testing
+@testable import SuoCore
+
+@Suite("Open Sesame (SuoCore) Dual-End Protocol & FSM Tests")
+struct SuoCoreTests {
+
+    @Test("QR Pairing Payload encodes, decodes, and enforces expiration")
+    func qrPairingPayloadCodecAndExpiry() {
+        let secret = SuoCryptoAuth.generateSharedSecret()
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let payload = QRPairingPayload(
+            macId: "MAC-SESAME-001",
+            macName: "Test MacBook Pro",
+            secret: secret,
+            validForSeconds: 180,
+            now: now
+        )
+        let encoded = payload.encodeQRString()
+        #expect(encoded != nil)
+
+        let decoded = QRPairingPayload.decode(from: encoded!)
+        #expect(decoded == payload)
+        #expect(decoded?.secretData == secret)
+        #expect(decoded?.isExpired(now: now.addingTimeInterval(60)) == false)
+        #expect(decoded?.isExpired(now: now.addingTimeInterval(200)) == true)
+    }
+
+    @Test("HMAC-SHA256 Challenge-Response signs, verifies, and rejects replay/tampering")
+    func hmacChallengeResponseAntiReplayAndTamperProtection() {
+        let secret = SuoCryptoAuth.generateSharedSecret()
+        let macID = "MAC-1234"
+        let challenge = ChallengePacket(flags: [.highFrequencyMode], sequence: 42)
+        let encodedChallenge = challenge.encode()
+        #expect(encodedChallenge.count == 22)
+        #expect(ChallengePacket.decode(encodedChallenge) == challenge)
+
+        let signedPacket = SuoCryptoAuth.signResponse(
+            challenge: challenge,
+            rssi: -54,
+            flags: [.heartbeat, .faceIDUnlockApproved],
+            phoneName: "小螃蟹",
+            macID: macID,
+            secret: secret
+        )
+
+        let verified = SuoCryptoAuth.verifyResponse(
+            signedPacket,
+            validChallenges: [challenge],
+            macID: macID,
+            secret: secret
+        )
+        #expect(verified?.rssi == -54)
+        #expect(verified?.phoneName == "小螃蟹")
+        #expect(verified?.flags.contains(.faceIDUnlockApproved) == true)
+
+        var tampered = signedPacket
+        tampered[2] = UInt8(bitPattern: Int8(-35))
+        #expect(SuoCryptoAuth.verifyResponse(tampered, validChallenges: [challenge], macID: macID, secret: secret) == nil)
+
+        let nextChallenge = ChallengePacket(flags: [], sequence: 43)
+        #expect(SuoCryptoAuth.verifyResponse(signedPacket, validChallenges: [nextChallenge], macID: macID, secret: secret) == nil)
+
+        // Detailed failure diagnostics distinguish wrong secret vs replayed/expired challenge vs malformed packet
+        let wrongSecret = SuoCryptoAuth.generateSharedSecret()
+        #expect(SuoCryptoAuth.verifyResponseDetailed(signedPacket, validChallenges: [challenge], macID: macID, secret: wrongSecret) == .failed(.invalidSignature))
+        #expect(SuoCryptoAuth.verifyResponseDetailed(signedPacket, validChallenges: [nextChallenge], macID: macID, secret: secret) == .failed(.challengeMismatchOrReplayed))
+        #expect(SuoCryptoAuth.verifyResponseDetailed(Data([1, 2, 3]), validChallenges: [challenge], macID: macID, secret: secret) == .failed(.malformedPacket))
+    }
+
+    @Test("RSSI filter rejects invalid sentinels, blocks single spikes, and responds rapidly to walking")
+    func rssiFilterRejectsSentinelsAndSmoothsSpikes() {
+        let filter = RSSIFilter()
+        let t0 = Date(timeIntervalSince1970: 10_000)
+
+        #expect(filter.process(rawRSSI: 127, timestamp: t0) == nil)
+        #expect(filter.process(rawRSSI: 0, timestamp: t0) == nil)
+        #expect(filter.process(rawRSSI: -130, timestamp: t0) == nil)
+
+        _ = filter.process(rawRSSI: -56, timestamp: t0)
+        _ = filter.process(rawRSSI: -55, timestamp: t0.addingTimeInterval(0.25))
+        let afterSpike = filter.process(rawRSSI: -92, timestamp: t0.addingTimeInterval(0.50))!
+        #expect(afterSpike > -60.0)
+
+        _ = filter.process(rawRSSI: -75, timestamp: t0.addingTimeInterval(0.75))
+        let afterWalk = filter.process(rawRSSI: -78, timestamp: t0.addingTimeInterval(1.00))!
+        #expect(afterWalk <= -71.0)
+    }
+
+    @Test("Three-tier distance presets and two-step real-world calibration preserve 8-10 dB hysteresis")
+    func threeTierPresetsAndRealWorldCalibration() {
+        var config = ProximityConfig(calibratedNearRSSI: -48.0)
+        config.applyDistancePreset(.near)
+        #expect(config.lockThresholdRSSI == -59.0)
+        #expect(config.unlockThresholdRSSI == -51.0)
+
+        config.applyDistancePreset(.medium)
+        #expect(config.lockThresholdRSSI == -66.0)
+        #expect(config.unlockThresholdRSSI == -57.0)
+
+        config.applyDistancePreset(.far)
+        #expect(config.lockThresholdRSSI == -74.0)
+        #expect(config.unlockThresholdRSSI == -64.0)
+
+        config.applyRealWorldCalibration(nearRSSI: -46.0, farRSSI: -72.0)
+        #expect(config.distancePreset == .customCalibrated)
+        #expect(config.unlockThresholdRSSI - config.lockThresholdRSSI >= 8.0)
+    }
+
+    @Test("Parallel HID check avoids serial delay while still blocking lock during active typing")
+    func parallelHIDCheckPreventsFalseLockWithoutSerialDelay() {
+        let fsm = ProximityStateMachine()
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        let config = ProximityConfig(
+            isMonitoringEnabled: true,
+            hasCompanionSecret: true,
+            unlockThresholdRSSI: -59,
+            lockThresholdRSSI: -68,
+            leaveConfirmSeconds: 3.0,
+            hidActiveSuppressionSeconds: 1.5
+        )
+
+        #expect(fsm.evaluateTick(
+            now: t0, filteredRSSI: -48, lastPacketAt: t0,
+            isScreenLocked: false, hidIdleSeconds: 0.2, isClamshellClosed: false, config: config
+        ) == nil)
+        #expect(fsm.state == .unlockedNear)
+
+        for sec in 1...4 {
+            let now = t0.addingTimeInterval(TimeInterval(sec))
+            let act = fsm.evaluateTick(
+                now: now, filteredRSSI: -75, lastPacketAt: now,
+                isScreenLocked: false, hidIdleSeconds: 0.3, isClamshellClosed: false, config: config
+            )
+            #expect(act == nil)
+        }
+
+        let lockAct = fsm.evaluateTick(
+            now: t0.addingTimeInterval(5.0), filteredRSSI: -75, lastPacketAt: t0.addingTimeInterval(5.0),
+            isScreenLocked: false, hidIdleSeconds: 2.0, isClamshellClosed: false, config: config
+        )
+        #expect(lockAct == .lockScreen)
+        #expect(fsm.state == .lockedAway)
+    }
+
+    @Test("UNKNOWN Bluetooth state and active video meeting pause prevent false auto-locks")
+    func unknownBluetoothAndMeetingProtection() {
+        let fsm = ProximityStateMachine()
+        let t0 = Date(timeIntervalSince1970: 2_000)
+        let config = ProximityConfig(
+            isMonitoringEnabled: true,
+            hasCompanionSecret: true,
+            enableMeetingProtection: true
+        )
+
+        let btAct = fsm.evaluateTick(
+            now: t0, filteredRSSI: -90, lastPacketAt: t0.addingTimeInterval(-30),
+            isScreenLocked: false, hidIdleSeconds: 60.0, isClamshellClosed: false,
+            bluetoothHealthIssue: .poweredOff, config: config
+        )
+        #expect(btAct == nil)
+        #expect(fsm.state == .unknown(.poweredOff))
+
+        let meetAct = fsm.evaluateTick(
+            now: t0.addingTimeInterval(10), filteredRSSI: -90, lastPacketAt: t0.addingTimeInterval(-30),
+            isScreenLocked: false, hidIdleSeconds: 60.0, isClamshellClosed: false,
+            bluetoothHealthIssue: nil, activeMeetingApp: "zoom.us", config: config
+        )
+        #expect(meetAct == nil)
+        #expect(fsm.state == .paused(.activeMeetingOrVideo(appName: "zoom.us")))
+    }
+
+    @Test("Circuit breaker wipes password after 2 failed unlock attempts")
+    func circuitBreakerWipesPasswordAfterTwoFailures() {
+        let fsm = ProximityStateMachine(maxUnlockAttempts: 2, unlockRetryIntervalSeconds: 3.0)
+        let t0 = Date(timeIntervalSince1970: 3_000)
+        let config = ProximityConfig(
+            isMonitoringEnabled: true,
+            hasCompanionSecret: true,
+            unlockThresholdRSSI: -59,
+            lockThresholdRSSI: -68,
+            unlockConfirmSeconds: 0.4,
+            clearPasswordOnCircuitBreak: true,
+            onlyUnlockAutoLockedSession: false
+        )
+
+        _ = fsm.evaluateTick(
+            now: t0, filteredRSSI: -80, lastPacketAt: t0,
+            isScreenLocked: true, hidIdleSeconds: 10.0, isClamshellClosed: false, config: config
+        )
+        #expect(fsm.state == .lockedAway)
+
+        _ = fsm.evaluateTick(now: t0.addingTimeInterval(1.0), filteredRSSI: -50, lastPacketAt: t0.addingTimeInterval(1.0), isScreenLocked: true, hidIdleSeconds: 10, isClamshellClosed: false, config: config)
+        #expect(fsm.evaluateTick(now: t0.addingTimeInterval(1.5), filteredRSSI: -50, lastPacketAt: t0.addingTimeInterval(1.5), isScreenLocked: true, hidIdleSeconds: 10, isClamshellClosed: false, config: config) == .wakeAndUnlock)
+        #expect(fsm.evaluateTick(now: t0.addingTimeInterval(4.7), filteredRSSI: -50, lastPacketAt: t0.addingTimeInterval(4.7), isScreenLocked: true, hidIdleSeconds: 10, isClamshellClosed: false, config: config) == .wakeAndUnlock)
+        #expect(fsm.evaluateTick(now: t0.addingTimeInterval(8.0), filteredRSSI: -50, lastPacketAt: t0.addingTimeInterval(8.0), isScreenLocked: true, hidIdleSeconds: 10, isClamshellClosed: false, config: config) == .clearStoredPasswordDueToFailures)
+    }
+
+    @Test("KeyCodeMapper maps complex passwords accurately")
+    func keyCodeMapperCoversComplexPasswordCharacters() {
+        let specs = KeyCodeMapper.mapPassword("Ab9!@_~ ")
+        #expect(specs.count == 8)
+        #expect(specs[0] == .virtualKey(code: 0x00, shift: true))
+        #expect(specs[3] == .virtualKey(code: 0x12, shift: true))
+        #expect(specs[6] == .virtualKey(code: 0x32, shift: true))
+        #expect(specs[7] == .virtualKey(code: 0x31, shift: false))
+    }
+
+    @Test("Reference meter mapping and signal trend summary reflect calibrated anchor and volatility")
+    func referenceMetersAndSignalTrendDiagnostics() {
+        let anchor = -50.0
+        #expect(abs(RSSIFilter.referenceMeters(forRSSI: -50.0, nearAnchor: anchor) - 0.4) < 0.05)
+        #expect(abs(RSSIFilter.referenceMeters(forRSSI: -61.0, nearAnchor: anchor) - 1.0) < 0.05)
+        #expect(abs(RSSIFilter.referenceMeters(forRSSI: -68.0, nearAnchor: anchor) - 3.0) < 0.05)
+        #expect(abs(RSSIFilter.referenceMeters(forRSSI: -76.0, nearAnchor: anchor) - 5.0) < 0.05)
+
+        let filter = RSSIFilter(medianWindowSize: 3, windowMaxAgeSeconds: 2.5)
+        let t0 = Date(timeIntervalSince1970: 5_000)
+        _ = filter.process(rawRSSI: -52, timestamp: t0)
+        _ = filter.process(rawRSSI: -68, timestamp: t0.addingTimeInterval(0.4))
+        _ = filter.process(rawRSSI: -51, timestamp: t0.addingTimeInterval(0.8))
+        #expect(filter.windowCapacity == 3)
+        #expect(filter.activeWindowCount == 3)
+        #expect((filter.recentSpreadDB ?? 0) >= 12.0)
+
+        let unstableText = RSSIFilter.describeSignalTrend(
+            samples: filter.samples,
+            currentRSSI: filter.currentFilteredRSSI,
+            lockThreshold: -68,
+            unlockThreshold: -59
+        )
+        #expect(unstableText == "信号不稳定，正在观察")
+    }
+}

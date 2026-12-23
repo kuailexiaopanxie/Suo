@@ -1,0 +1,27 @@
+# macOS / Xcode / SwiftPM
+.DS_Store
+.build/
+.swiftpm/
+dist/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.xccheckout
+
+# Windows / .NET / Visual Studio / C++
+Windows/dist/
+**/bin/
+**/obj/
+.vs/
+*.user
+*.suo
+*.pdb
+*.log
+
+# Local secrets / credentials
+*.dpapi
+*.p12
+*.mobileprovision
+.env
+.env.*
