@@ -15,6 +15,7 @@ public partial class App : WpfApplication
     private System.Drawing.Icon? _closedIcon;
 
     private SesameBackendClient? _backend;
+    private AppUpdateManager? _updater;
     private TrayFlyoutWindow? _flyout;
     private SettingsWindow? _settingsWindow;
     private HwndSource? _messageWindow;
@@ -35,6 +36,7 @@ public partial class App : WpfApplication
         SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
 
         _backend = new SesameBackendClient();
+        _updater = new AppUpdateManager();
         _backend.DoorOpenStateChanged += open =>
         {
             if (!Dispatcher.HasShutdownStarted)
@@ -46,6 +48,7 @@ public partial class App : WpfApplication
 
         await _backend.InitializeAsync();
         UpdateTrayIconVisual(_backend.Latest.State.IsDoorOpen);
+        _updater.ScheduleStartupCheckIfNeeded();
 
         // Open Settings automatically on first launch if no device is paired yet
         if (!_backend.Latest.Config.HasCompanionSecret)
@@ -109,23 +112,23 @@ public partial class App : WpfApplication
 
     public void ToggleTrayFlyout()
     {
-        if (_backend is null) return;
+        if (_backend is null || _updater is null) return;
         if (_flyout is not null && _flyout.IsVisible)
         {
             _flyout.Hide();
             return;
         }
-        _flyout ??= new TrayFlyoutWindow(_backend, OpenSettingsWindow, ExitApplication);
+        _flyout ??= new TrayFlyoutWindow(_backend, _updater, OpenSettingsWindow, ExitApplication);
         _flyout.ShowNearTray();
     }
 
     public void OpenSettingsWindow(int tabIndex)
     {
-        if (_backend is null) return;
+        if (_backend is null || _updater is null) return;
         _flyout?.Hide();
         if (_settingsWindow is null || !_settingsWindow.IsLoaded)
         {
-            _settingsWindow = new SettingsWindow(_backend);
+            _settingsWindow = new SettingsWindow(_backend, _updater, ExitApplication);
         }
         _settingsWindow.SelectTab(tabIndex);
         if (!_settingsWindow.IsVisible)
@@ -201,6 +204,7 @@ public partial class App : WpfApplication
         }
         _openIcon?.Dispose();
         _closedIcon?.Dispose();
+        _updater?.Dispose();
         _backend?.Dispose();
         _singleInstanceMutex?.Dispose();
         base.OnExit(e);

@@ -24,6 +24,17 @@ jobs:
       - name: Run macOS SuoCore unit tests
         run: ./scripts/run_tests.sh
 
+      - name: Inject version into macOS Info.plist
+        run: |
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          else
+            VER="1.0.0"
+          fi
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VER" Resources/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER:-1}" Resources/Info.plist
+          echo "Injected macOS version: $VER (build ${GITHUB_RUN_NUMBER:-1})"
+
       - name: Build & sign Apple Silicon macOS app (arm64)
         run: ./scripts/build_app.sh release
 
@@ -91,10 +102,24 @@ jobs:
         run: |
           msbuild Windows\src\SesameCredProvider\SesameCredProvider.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
 
+      - name: Resolve Windows release version
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $ver = $env:GITHUB_REF.Substring("refs/tags/v".Length)
+          } else {
+            $ver = "1.0.0"
+          }
+          $numericVer = ($ver -split '-')[0]
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "NUMERIC_VERSION=$numericVer" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Resolved Windows version: $ver (numeric: $numericVer)"
+
       - name: Publish self-contained SesameApp.exe (Mode B + Tray UI)
         run: |
           dotnet publish Windows\src\SesameApp\SesameApp.csproj `
             -c Release -r win-x64 --self-contained true `
+            -p:Version=$env:NUMERIC_VERSION `
+            -p:InformationalVersion=$env:RELEASE_VERSION `
             -p:PublishSingleFile=true `
             -p:IncludeNativeLibrariesForSelfExtract=true `
             -p:IncludeAllContentForSelfExtract=true `
@@ -107,6 +132,8 @@ jobs:
         run: |
           dotnet publish Windows\src\SesameService\SesameService.csproj `
             -c Release -r win-x64 --self-contained true `
+            -p:Version=$env:NUMERIC_VERSION `
+            -p:InformationalVersion=$env:RELEASE_VERSION `
             -p:PublishSingleFile=true `
             -p:IncludeNativeLibrariesForSelfExtract=true `
             -p:IncludeAllContentForSelfExtract=true `
@@ -150,6 +177,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout tag metadata
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Download macOS artifact
         uses: actions/download-artifact@v4
         with:
@@ -162,10 +194,52 @@ jobs:
           name: OpenSesame-Windows-x64
           path: release_assets
 
-      - name: Combine SHA256SUMS.txt
+      - name: Combine SHA256SUMS.txt and generate update-manifest.json
         run: |
           cat release_assets/SHA256SUMS-macOS.txt release_assets/SHA256SUMS-Windows.txt > release_assets/SHA256SUMS.txt
           cat release_assets/SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import datetime, json, os, subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag[1:] if tag.startswith("v") else tag
+
+          sums = {}
+          with open("release_assets/SHA256SUMS.txt", encoding="utf-8") as f:
+              for line in f:
+                  parts = line.strip().split()
+                  if len(parts) >= 2:
+                      sums[parts[-1]] = parts[0].lower()
+
+          tag_note = subprocess.check_output(
+              ["git", "tag", "-l", "--format=%(contents:subject)", tag],
+              text=True
+          ).strip()
+          if not tag_note:
+              tag_note = "双平台功能优化与安全更新"
+
+          base_dl = f"https://github.com/{repo}/releases/download/{tag}"
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": tag_note,
+              "releaseUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "macos_arm64": {
+                  "url": f"{base_dl}/OpenSesame-macOS-arm64.zip",
+                  "sha256": sums["OpenSesame-macOS-arm64.zip"],
+              },
+              "windows_x64": {
+                  "url": f"{base_dl}/OpenSesame-Windows-x64.zip",
+                  "sha256": sums["OpenSesame-Windows-x64.zip"],
+              },
+          }
+          with open("release_assets/update-manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
 
       - name: Publish unified GitHub Release (macOS + Windows)
         uses: softprops/action-gh-release@v2
@@ -174,7 +248,7 @@ jobs:
           body: |
             ### 芝麻开门（OpenSesame）跨平台近场自动锁屏 / 解锁工具
 
-            纯双端加密（32 字节本地共享密钥 + HMAC-SHA256 防重放），彻底解耦云账号，支持一台 **iPhone「芝麻」** 同时守护 **MacBook 与 Windows 笔记本**。
+            纯双端加密（32 字节本地共享密钥 + HMAC-SHA256 防重放），彻底解耦云账号，支持一台 **iPhone「芝麻」** 同时守护 **MacBook 与 Windows 笔记本**。内置应用内检查更新与 SHA-256 校验一键自动升级。
 
             ---
 
@@ -197,3 +271,4 @@ jobs:
             release_assets/OpenSesame-macOS-arm64.zip
             release_assets/OpenSesame-Windows-x64.zip
             release_assets/SHA256SUMS.txt
+            release_assets/update-manifest.json

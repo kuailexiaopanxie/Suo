@@ -11,15 +11,17 @@ namespace SesameApp;
 public partial class TrayFlyoutWindow : Window
 {
     private readonly SesameBackendClient _backend;
+    private readonly AppUpdateManager _updater;
     private readonly Action<int> _openSettings;
     private readonly Action _exitApp;
     private UiAlertSpec? _currentAlert;
     private bool _suppressToggleEvent;
 
-    public TrayFlyoutWindow(SesameBackendClient backend, Action<int> openSettings, Action exitApp)
+    public TrayFlyoutWindow(SesameBackendClient backend, AppUpdateManager updater, Action<int> openSettings, Action exitApp)
     {
         InitializeComponent();
         _backend = backend;
+        _updater = updater;
         _openSettings = openSettings;
         _exitApp = exitApp;
 
@@ -28,7 +30,13 @@ public partial class TrayFlyoutWindow : Window
             if (!Dispatcher.HasShutdownStarted)
                 Dispatcher.BeginInvoke(() => Render(snap));
         };
+        _updater.StateChanged += st =>
+        {
+            if (!Dispatcher.HasShutdownStarted)
+                Dispatcher.BeginInvoke(() => RenderUpdateStrip(st));
+        };
         IsVisibleChanged += (_, _) => _backend.RegisterVisibleUi(IsVisible);
+        RenderUpdateStrip(_updater.State);
     }
 
     public void ShowNearTray()
@@ -231,4 +239,39 @@ public partial class TrayFlyoutWindow : Window
         await _backend.SendCommandAsync(new PipeCommandRequest { Action = "RESUME" });
 
     private void ExitBtn_Click(object sender, RoutedEventArgs e) => _exitApp();
+
+    private void RenderUpdateStrip(AppUpdateState st)
+    {
+        switch (st.Kind)
+        {
+            case UpdatePhaseKind.Available when st.Manifest is not null:
+                FlyoutUpdateStrip.Visibility = Visibility.Visible;
+                FlyoutUpdateText.Text = $"发现新版本 v{st.Manifest.Version}";
+                FlyoutUpdateBtn.Visibility = Visibility.Visible;
+                FlyoutUpdateBar.Visibility = Visibility.Collapsed;
+                break;
+            case UpdatePhaseKind.Downloading when st.Manifest is not null:
+                FlyoutUpdateStrip.Visibility = Visibility.Visible;
+                FlyoutUpdateText.Text = $"下载 v{st.Manifest.Version} ({(int)(st.Progress * 100)}%)";
+                FlyoutUpdateBtn.Visibility = Visibility.Collapsed;
+                FlyoutUpdateBar.Visibility = Visibility.Visible;
+                FlyoutUpdateBar.Value = st.Progress;
+                break;
+            case UpdatePhaseKind.Installing when st.Manifest is not null:
+                FlyoutUpdateStrip.Visibility = Visibility.Visible;
+                FlyoutUpdateText.Text = $"正在校验安装 v{st.Manifest.Version}...";
+                FlyoutUpdateBtn.Visibility = Visibility.Collapsed;
+                FlyoutUpdateBar.Visibility = Visibility.Collapsed;
+                break;
+            default:
+                FlyoutUpdateStrip.Visibility = Visibility.Collapsed;
+                break;
+        }
+    }
+
+    private async void FlyoutUpdateBtn_Click(object sender, RoutedEventArgs e)
+    {
+        bool isModeA = _backend.IsUsingSystemService || _backend.Latest.Diagnostics.IsCredentialProviderRegistered;
+        await _updater.DownloadAndInstallAsync(isModeA, () => Dispatcher.BeginInvoke(_exitApp));
+    }
 }

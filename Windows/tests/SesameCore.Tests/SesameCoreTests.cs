@@ -184,4 +184,33 @@ public sealed class SesameCoreTests
                 BluetoothHealthReason.None, null, false, cfg));
         Assert.Equal(ProximityStateKind.CircuitBroken, fsm.State.Kind);
     }
+
+    [Fact]
+    public void UpdateManifest_ComparesVersionsAndValidatesTrustedHttpsAndSha256()
+    {
+        Assert.True(SemanticVersion.TryParse("v1.0.1", out var v101));
+        Assert.True(SemanticVersion.TryParse("1.0.0+deadbeef", out var v100));
+        Assert.True(SemanticVersion.TryParse("1.0.1-beta.1", out var v101Beta));
+        Assert.True(v101 > v100);
+        Assert.True(v101 > v101Beta);
+
+        const string json = """
+        {
+          "version": "1.0.2",
+          "tag": "v1.0.2",
+          "notes": "支持一键自动更新",
+          "windows_x64": {
+            "url": "https://github.com/kuailexiaopanxie/Suo/releases/download/v1.0.2/OpenSesame-Windows-x64.zip",
+            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          }
+        }
+        """;
+        var manifest = System.Text.Json.JsonSerializer.Deserialize<AppUpdateManifest>(json);
+        Assert.NotNull(manifest);
+        Assert.True(manifest!.IsNewerThan("1.0.1"));
+        Assert.False(manifest.IsNewerThan("1.0.2"));
+        Assert.True(manifest.WindowsX64!.IsTrustedAndValid);
+        Assert.False(AppUpdateConstants.IsTrustedDownloadUrl("http://github.com/fake.zip"));
+        Assert.False(AppUpdateConstants.IsTrustedDownloadUrl("https://evil.com/fake.zip"));
+    }
 }

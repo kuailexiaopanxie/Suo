@@ -5,7 +5,8 @@
     卸载后可完全恢复纯净状态，亦可随时切回免管理员模式 B。
 #>
 param(
-    [string]$InstallDir = "$env:ProgramFiles\OpenSesame"
+    [string]$InstallDir = "$env:ProgramFiles\OpenSesame",
+    [switch]$Silent
 )
 
 $ErrorActionPreference = "Stop"
@@ -67,7 +68,21 @@ if ($AppExeSrc) {
 }
 
 Write-Host "==> [3/5] 部署并注册原生锁屏解锁插件 (ICredentialProviderV2)..." -ForegroundColor Cyan
-Copy-Item -Path $CredDllSrc -Destination $System32Dll -Force
+try {
+    Copy-Item -Path $CredDllSrc -Destination $System32Dll -Force -ErrorAction Stop
+} catch {
+    # Windows allows renaming a DLL even while LogonUI.exe holds a handle -> zero-reboot hot swap!
+    $stamp = Get-Date -Format "yyyyMMddHHmmss"
+    $oldDll = "$System32Dll.old.$stamp"
+    Move-Item -Path $System32Dll -Destination $oldDll -Force
+    Copy-Item -Path $CredDllSrc -Destination $System32Dll -Force
+    $pendingKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager"
+    $existingPending = (Get-ItemProperty -Path $pendingKey -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
+    $entry = @("\??\$oldDll", "")
+    if ($existingPending) { $entry = $existingPending + $entry }
+    Set-ItemProperty -Path $pendingKey -Name PendingFileRenameOperations -Value ([string[]]$entry)
+    Write-Host "    已热替换锁屏插件（旧版本将在下次重启时自动清理）" -ForegroundColor Yellow
+}
 
 $CredProvKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\$Clsid"
 $ClsidKey = "HKLM:\SOFTWARE\Classes\CLSID\$Clsid"
@@ -94,8 +109,10 @@ if (Test-Path $installedApp) {
     Start-Process -FilePath $installedApp
 }
 
-Write-Host ""
-Write-Host "模式 A 安装成功！" -ForegroundColor Green
-Write-Host "  1. 请在托盘打开「芝麻开门」->「设备认主」用 iPhone「芝麻」扫码配对。"
-Write-Host "  2. 前往「安全防护与自检」-> 确认已选择「模式 A 全自动」，并填入 Windows 登录用户名与密码（仅经 DPAPI 加密存本机）。"
-Write-Host "  3. 点击「一键自检开关门」验证全自动锁屏与无感解锁。"
+if (-not $Silent) {
+    Write-Host ""
+    Write-Host "模式 A 安装成功！" -ForegroundColor Green
+    Write-Host "  1. 请在托盘打开「芝麻开门」->「设备认主」用 iPhone「芝麻」扫码配对。"
+    Write-Host "  2. 前往「安全防护与自检」-> 确认已选择「模式 A 全自动」，并填入 Windows 登录用户名与密码（仅经 DPAPI 加密存本机）。"
+    Write-Host "  3. 点击「一键自检开关门」验证全自动锁屏与无感解锁。"
+}

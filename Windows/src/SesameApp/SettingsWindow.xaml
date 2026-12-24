@@ -407,6 +407,27 @@
                                         <TextBlock Text="常驻系统托盘，安静守候" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,1.5,0,0" />
                                     </StackPanel>
                                 </DockPanel>
+
+                                <Rectangle Height="1" Fill="{DynamicResource DividerBrush}" />
+                                <StackPanel Margin="16,10">
+                                    <DockPanel>
+                                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                                            <Button x:Name="CheckUpdateBtn" Content="检查更新" Style="{StaticResource OutlineButtonStyle}" Padding="10,4.5" FontSize="11.5" Margin="0,0,6,0" Click="CheckUpdateBtn_Click" />
+                                            <Button x:Name="InstallUpdateBtn" Content="立即更新并重启" Style="{StaticResource SoftButtonStyle}" Padding="10,4.5" FontSize="11.5" Margin="0,0,6,0" Visibility="Collapsed" Click="InstallUpdateBtn_Click" />
+                                            <Button x:Name="WebReleaseBtn" Content="网页下载" Style="{StaticResource OutlineButtonStyle}" Padding="10,4.5" FontSize="11.5" Margin="0,0,6,0" Visibility="Collapsed" Click="WebReleaseBtn_Click" />
+                                            <TextBlock Text="自动检查" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" Margin="4,0,5,0" />
+                                            <CheckBox x:Name="AutoCheckUpdateToggle" Style="{StaticResource SlidingSwitchStyle}" VerticalAlignment="Center" Click="AutoCheckUpdateToggle_Click" />
+                                        </StackPanel>
+                                        <StackPanel Margin="0,0,10,0">
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="软件版本与自动更新" FontSize="13" FontWeight="Medium" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                <TextBlock x:Name="AppVersionText" Text="v1.0.0" FontSize="11" FontFamily="Consolas" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" Margin="6,0,0,0" />
+                                            </StackPanel>
+                                            <TextBlock x:Name="UpdateStatusText" Text="通过 GitHub Releases 安全校验 SHA-256 并一键升级" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,1.5,0,0" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                    <ProgressBar x:Name="SettingsUpdateBar" Height="4" Maximum="1.0" Margin="0,7,0,0" Visibility="Collapsed" />
+                                </StackPanel>
                             </StackPanel>
                         </Border>
 

@@ -1070,6 +1070,10 @@ struct SettingsAndCalibrationView: View {
                         set: { coordinator.setLaunchAtLogin($0) }
                     )
                 )
+
+                NativeHairline()
+
+                UpdateSettingsRowView(updater: coordinator.updater)
             }
 
             // Section 3: Collapsible Technical Diagnostics Drawer (Default Collapsed!)
@@ -1383,6 +1387,118 @@ struct SettingsAndCalibrationView: View {
             passwordSaveFeedback = "已加密存入本机安全存储，可点击上方「一键自检开关门」测试。"
         } catch {
             passwordSaveFeedback = "保存失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+private struct UpdateSettingsRowView: View {
+    @ObservedObject var updater: AppUpdateManager
+
+    private static let timeFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("软件版本与自动更新")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(SesameTheme.textPrimary)
+                        Text("v\(updater.currentVersion)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(SesameTheme.textMuted)
+                    }
+                    Text(statusSubtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(statusColor)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 8) {
+                    actionButtons
+
+                    HStack(spacing: 5) {
+                        Text("自动检查")
+                            .font(.system(size: 11))
+                            .foregroundStyle(SesameTheme.textMuted)
+                        Toggle("", isOn: $updater.autoCheckEnabled)
+                            .toggleStyle(NativeSlidingSwitchStyle())
+                            .labelsHidden()
+                    }
+                }
+            }
+
+            if case .downloading(_, let progress) = updater.phase {
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+                    .tint(SesameTheme.green)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        switch updater.phase {
+        case .available:
+            Button("立即更新并重启") {
+                updater.downloadAndInstallAvailableUpdate()
+            }
+            .buttonStyle(NativeSoftButtonStyle(compact: true))
+        case .downloading, .installing:
+            Button("更新中...") {}
+                .buttonStyle(NativeOutlineButtonStyle(compact: true))
+                .disabled(true)
+        case .failed:
+            Button("重试") {
+                updater.checkForUpdates(userInitiated: true)
+            }
+            .buttonStyle(NativeSoftButtonStyle(compact: true))
+            Button("网页下载") {
+                updater.openReleasesPage()
+            }
+            .buttonStyle(NativeOutlineButtonStyle(compact: true))
+        default:
+            Button(updater.phase == .checking ? "检查中..." : "检查更新") {
+                updater.checkForUpdates(userInitiated: true)
+            }
+            .buttonStyle(NativeOutlineButtonStyle(compact: true))
+            .disabled(updater.phase == .checking)
+        }
+    }
+
+    private var statusSubtitle: String {
+        switch updater.phase {
+        case .idle:
+            return "通过 GitHub Releases 安全校验 SHA-256 并一键升级"
+        case .checking:
+            return "正在检查 GitHub 最新版本..."
+        case .upToDate(let date):
+            return "已是最新版本（\(Self.timeFmt.string(from: date)) 已检查）"
+        case .available(let manifest):
+            let note = (manifest.notes?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""
+            return "发现新版本 v\(manifest.version)\(note)"
+        case .downloading(let version, let progress):
+            return "正在下载 v\(version)（\(Int(progress * 100))%）..."
+        case .installing(let version):
+            return "正在校验 SHA-256 并准备替换 v\(version)..."
+        case .failed(let message):
+            return message
+        }
+    }
+
+    private var statusColor: Color {
+        switch updater.phase {
+        case .available: return SesameTheme.green
+        case .failed: return SesameTheme.orange
+        default: return SesameTheme.textMuted
         }
     }
 }

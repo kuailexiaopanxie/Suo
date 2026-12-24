@@ -12,20 +12,30 @@ namespace SesameApp;
 public partial class SettingsWindow : Window
 {
     private readonly SesameBackendClient _backend;
+    private readonly AppUpdateManager _updater;
+    private readonly Action _exitApp;
     private int _selectedTabIndex;
     private bool _suppressUiEvents;
     private string _renderedQrContent = "";
 
-    public SettingsWindow(SesameBackendClient backend)
+    public SettingsWindow(SesameBackendClient backend, AppUpdateManager updater, Action exitApp)
     {
         InitializeComponent();
         _backend = backend;
+        _updater = updater;
+        _exitApp = exitApp;
         WinUserBox.Text = Environment.UserName;
+        AppVersionText.Text = $"v{_updater.CurrentVersion}";
 
         _backend.UiSnapshotUpdated += snap =>
         {
             if (!Dispatcher.HasShutdownStarted)
                 Dispatcher.BeginInvoke(() => Render(snap));
+        };
+        _updater.StateChanged += st =>
+        {
+            if (!Dispatcher.HasShutdownStarted)
+                Dispatcher.BeginInvoke(() => RenderUpdateState(st));
         };
         IsVisibleChanged += (_, _) => _backend.RegisterVisibleUi(IsVisible);
         Closing += (_, args) =>
@@ -36,6 +46,7 @@ public partial class SettingsWindow : Window
 
         SelectTab(0);
         Render(_backend.Latest);
+        RenderUpdateState(_updater.State);
     }
 
     public void SelectTab(int index)
@@ -418,5 +429,63 @@ public partial class SettingsWindow : Window
     {
         if (_suppressUiEvents) return;
         _backend.SetLaunchAtLogin(LaunchAtLoginToggle.IsChecked == true);
+    }
+
+    private void RenderUpdateState(AppUpdateState st)
+    {
+        _suppressUiEvents = true;
+        AutoCheckUpdateToggle.IsChecked = _updater.AutoCheckEnabled;
+        _suppressUiEvents = false;
+
+        SettingsUpdateBar.Visibility = st.Kind == UpdatePhaseKind.Downloading ? Visibility.Visible : Visibility.Collapsed;
+        SettingsUpdateBar.Value = st.Progress;
+
+        CheckUpdateBtn.Visibility = st.Kind is UpdatePhaseKind.Idle or UpdatePhaseKind.UpToDate or UpdatePhaseKind.Checking
+            ? Visibility.Visible : Visibility.Collapsed;
+        CheckUpdateBtn.Content = st.Kind == UpdatePhaseKind.Checking ? "检查中..." : "检查更新";
+        CheckUpdateBtn.IsEnabled = st.Kind != UpdatePhaseKind.Checking;
+
+        InstallUpdateBtn.Visibility = st.Kind is UpdatePhaseKind.Available or UpdatePhaseKind.Downloading or UpdatePhaseKind.Installing
+            ? Visibility.Visible : Visibility.Collapsed;
+        bool isModeA = _backend.IsUsingSystemService || _backend.Latest.Diagnostics.IsCredentialProviderRegistered;
+        InstallUpdateBtn.Content = st.Kind == UpdatePhaseKind.Available
+            ? (isModeA ? "升级服务并重启" : "立即更新并重启")
+            : "更新中...";
+        InstallUpdateBtn.IsEnabled = st.Kind == UpdatePhaseKind.Available;
+
+        WebReleaseBtn.Visibility = st.Kind == UpdatePhaseKind.Failed ? Visibility.Visible : Visibility.Collapsed;
+        if (st.Kind == UpdatePhaseKind.Failed)
+        {
+            CheckUpdateBtn.Visibility = Visibility.Visible;
+            CheckUpdateBtn.Content = "重试";
+            CheckUpdateBtn.IsEnabled = true;
+        }
+
+        UpdateStatusText.Text = string.IsNullOrWhiteSpace(st.Message)
+            ? "通过 GitHub Releases 安全校验 SHA-256 并一键升级"
+            : st.Message;
+        UpdateStatusText.Foreground = SeverityBrush(st.Kind switch
+        {
+            UpdatePhaseKind.Available => UiSeverity.Normal,
+            UpdatePhaseKind.Failed => UiSeverity.Warning,
+            _ => UiSeverity.Muted
+        });
+    }
+
+    private async void CheckUpdateBtn_Click(object sender, RoutedEventArgs e) =>
+        await _updater.CheckForUpdatesAsync(userInitiated: true);
+
+    private async void InstallUpdateBtn_Click(object sender, RoutedEventArgs e)
+    {
+        bool isModeA = _backend.IsUsingSystemService || _backend.Latest.Diagnostics.IsCredentialProviderRegistered;
+        await _updater.DownloadAndInstallAsync(isModeA, () => Dispatcher.BeginInvoke(_exitApp));
+    }
+
+    private void WebReleaseBtn_Click(object sender, RoutedEventArgs e) => _updater.OpenReleasesPage();
+
+    private void AutoCheckUpdateToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents) return;
+        _updater.AutoCheckEnabled = AutoCheckUpdateToggle.IsChecked == true;
     }
 }

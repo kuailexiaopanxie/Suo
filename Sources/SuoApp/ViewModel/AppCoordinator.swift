@@ -94,6 +94,7 @@ public final class AppCoordinator: ObservableObject {
     }()
 
     public let menuBarIconModel = MenuBarIconModel()
+    public let updater = AppUpdateManager()
 
     private var isNormalizingConfig = false
 
@@ -171,6 +172,7 @@ public final class AppCoordinator: ObservableObject {
         refreshSystemPermissionsAndStatus()
         syncCompanionServer()
         startHeartbeat()
+        updater.scheduleStartupCheckIfNeeded()
     }
 
     public var currentProximityZone: ProximityZone? {

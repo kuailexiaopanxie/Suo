@@ -231,4 +231,30 @@ struct SuoCoreTests {
         )
         #expect(unstableText == "信号不稳定，正在观察")
     }
+
+    @Test("Update manifest decodes and semantic version comparison enforces trusted HTTPS + SHA-256")
+    func updateManifestAndSemanticVersion() throws {
+        #expect(SemanticVersion(parsing: "v1.0.1")! > SemanticVersion(parsing: "1.0.0")!)
+        #expect(SemanticVersion(parsing: "1.2.0")! > SemanticVersion(parsing: "1.1.9")!)
+        #expect(SemanticVersion(parsing: "1.0.1")! > SemanticVersion(parsing: "1.0.1-beta.1")!)
+        #expect(SemanticVersion(parsing: "1.0.0+abc123") == SemanticVersion(parsing: "1.0.0"))
+
+        let json = """
+        {
+          "version": "1.0.2",
+          "tag": "v1.0.2",
+          "notes": "修复若干问题",
+          "macos_arm64": {
+            "url": "https://github.com/kuailexiaopanxie/Suo/releases/download/v1.0.2/OpenSesame-macOS-arm64.zip",
+            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          }
+        }
+        """
+        let manifest = try JSONDecoder().decode(AppUpdateManifest.self, from: Data(json.utf8))
+        #expect(manifest.isNewerThan(currentVersion: "1.0.1"))
+        #expect(!manifest.isNewerThan(currentVersion: "1.0.2"))
+        #expect(manifest.macosArm64?.isTrustedAndValid == true)
+        #expect(!AppUpdateConstants.isTrustedDownloadURL("http://github.com/evil.zip"))
+        #expect(!AppUpdateConstants.isTrustedDownloadURL("https://evil.example.com/a.zip"))
+    }
 }

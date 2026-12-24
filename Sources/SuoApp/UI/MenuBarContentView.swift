@@ -155,6 +155,11 @@ struct MenuBarContentView: View {
             }
             .padding(.horizontal, 13)
             .padding(.vertical, 12)
+
+            // F. Conditional Single-Line Update Strip (Hidden when already up-to-date!)
+            MenuBarUpdateBannerView(updater: coordinator.updater) {
+                openSettingsWindow(tab: .security)
+            }
         }
     }
 
@@ -293,5 +298,57 @@ struct MenuBarContentView: View {
         coordinator.selectedSettingsTab = tab
         NSApp.activate(ignoringOtherApps: true)
         openWindow(id: "settings")
+    }
+}
+
+private struct MenuBarUpdateBannerView: View {
+    @ObservedObject var updater: AppUpdateManager
+    let openSecurityTab: () -> Void
+
+    var body: some View {
+        switch updater.phase {
+        case .available(let manifest):
+            NativeHairline()
+            HStack(spacing: 8) {
+                NativeStatusDot(color: SesameTheme.green, size: 6)
+                Text("发现新版本 v\(manifest.version)")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(SesameTheme.textPrimary)
+                    .lineLimit(1)
+                Spacer()
+                Button("立即更新") {
+                    updater.downloadAndInstallAvailableUpdate()
+                }
+                .buttonStyle(NativeSoftButtonStyle(compact: true))
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 8.5)
+        case .downloading(let version, let progress):
+            NativeHairline()
+            HStack(spacing: 8) {
+                Text("正在下载 v\(version) (\(Int(progress * 100))%)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(SesameTheme.textSecondary)
+                Spacer()
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+                    .frame(width: 90)
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 8.5)
+        case .installing(let version):
+            NativeHairline()
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.mini)
+                Text("正在校验并安装 v\(version)...")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(SesameTheme.textSecondary)
+                Spacer()
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 8.5)
+        default:
+            EmptyView()
+        }
     }
 }
