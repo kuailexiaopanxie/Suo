@@ -1073,10 +1073,6 @@ struct SettingsAndCalibrationView: View {
 
                 NativeHairline()
 
-                LocalSigningSettingsRowView(signing: coordinator.localSigning)
-
-                NativeHairline()
-
                 UpdateSettingsRowView(updater: coordinator.updater)
             }
 
@@ -1391,98 +1387,6 @@ struct SettingsAndCalibrationView: View {
             passwordSaveFeedback = "已加密存入本机安全存储，可点击上方「一键自检开关门」测试。"
         } catch {
             passwordSaveFeedback = "保存失败：\(error.localizedDescription)"
-        }
-    }
-}
-
-private struct LocalSigningSettingsRowView: View {
-    @ObservedObject var signing: LocalSigningManager
-
-    var body: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text("本机固定签名证书")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(SesameTheme.textPrimary)
-                    if case .active = signing.status {
-                        HStack(spacing: 4) {
-                            NativeStatusDot(color: SesameTheme.green, size: 5.5)
-                            Text("已启用")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(SesameTheme.green)
-                        }
-                    }
-                }
-                Text(statusSubtitle)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(statusColor)
-                    .lineLimit(2)
-            }
-
-            Spacer(minLength: 8)
-
-            trailingControl
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .onAppear {
-            signing.refreshStatus()
-        }
-    }
-
-    @ViewBuilder
-    private var trailingControl: some View {
-        switch signing.status {
-        case .notInstalled, .unknown:
-            Button("安装签名证书") {
-                signing.installCertificateAndResignCurrentApp()
-            }
-            .buttonStyle(NativeSoftButtonStyle(compact: true))
-        case .installedNeedsResign:
-            Button("重签并重启") {
-                signing.installCertificateAndResignCurrentApp()
-            }
-            .buttonStyle(NativeSoftButtonStyle(compact: true))
-        case .active:
-            Text("更新免重授权")
-                .font(.system(size: 11.5))
-                .foregroundStyle(SesameTheme.textMuted)
-        case .working:
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.mini)
-                Text("处理中...")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(SesameTheme.textSecondary)
-            }
-        case .failed:
-            Button("重试") {
-                signing.installCertificateAndResignCurrentApp()
-            }
-            .buttonStyle(NativeSoftButtonStyle(compact: true))
-        }
-    }
-
-    private var statusSubtitle: String {
-        switch signing.status {
-        case .unknown, .notInstalled:
-            return "在登录钥匙串生成本机专属证书并重签，后续更新不再反复弹钥匙串"
-        case .installedNeedsResign:
-            return "本机已存在固定证书，但当前版本尚未重签，点击右侧即可应用"
-        case .active:
-            return "当前已由本机固定证书签名，后续应用内自动更新自动沿用此身份"
-        case .working(let msg):
-            return msg
-        case .failed(let err):
-            return err
-        }
-    }
-
-    private var statusColor: Color {
-        switch signing.status {
-        case .active: return SesameTheme.textSecondary
-        case .installedNeedsResign, .failed: return SesameTheme.orange
-        default: return SesameTheme.textMuted
         }
     }
 }
