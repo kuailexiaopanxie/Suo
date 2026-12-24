@@ -5,10 +5,6 @@ on:
     branches:
       - main
       - master
-    paths:
-      - "Windows/**"
-      - "Resources/MacIconSource.jpg"
-      - ".github/workflows/build-windows.yml"
     tags:
       - "v*"
   pull_request:
@@ -111,6 +107,18 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: 芝麻开门 OpenSesame ${{ github.ref_name }}
+          body: |
+            ### 芝麻开门（OpenSesame）Windows 10/11 笔记本版
+
+            纯双端加密（32 字节本地共享密钥 + HMAC-SHA256 防重放）近场自动锁屏 / 解锁工具，彻底解耦云账号，支持一台 iPhone「芝麻」同时守护 MacBook 与 Windows 笔记本。
+
+            #### 使用方式（下载下方 `OpenSesame-Windows-x64.zip` 解压）
+            - **模式 B（免管理员开箱即用）**：直接双击 **`SesameApp.exe`**，离开自动锁屏并熄屏，靠近自动唤醒屏幕（可直接配合 Windows Hello 人脸/指纹或 PIN）。
+            - **模式 A（全自动无感解锁）**：双击 **`Install-ModeA-Admin.bat`**（确认管理员授权）部署 Session 0 后台守护服务与原生 C++ `ICredentialProviderV2` 锁屏插件，在「安全防护与自检」保存本机 Windows 登录密码（仅经 DPAPI 加密存本机）即可走近全自动解锁；卸载运行 **`Uninstall-ModeA-Admin.bat`**。
+
+            #### 配套 iPhone「芝麻」App
+            使用 Xcode 编译安装仓库 `iOSCompanion/SuoCompanion.xcodeproj` 到 iPhone，扫码即可认主。
           files: |
             Windows/dist/OpenSesame-Windows-x64.zip
             Windows/dist/SHA256SUMS.txt
