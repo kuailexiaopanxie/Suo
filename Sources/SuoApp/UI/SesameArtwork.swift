@@ -383,6 +383,57 @@ struct NativeOutlineButtonStyle: ButtonStyle {
     }
 }
 
+/// Compact native macOS toolbar icon button: subtle glyph at rest, crisp white rounded-square pill on hover.
+struct NativeFooterIconButton: View {
+    let systemName: String
+    let helpText: String
+    var hoverTint: Color = SesameTheme.textPrimary
+    var spinDegrees: Double = 0
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(isHovered ? hoverTint : SesameTheme.textSecondary)
+                .rotationEffect(.degrees(spinDegrees))
+                .frame(width: 26, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(isHovered ? SesameTheme.surface : Color.clear)
+                        .shadow(
+                            color: isHovered ? Color.black.opacity(0.07) : Color.clear,
+                            radius: 2,
+                            y: 0.8
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(isHovered ? SesameTheme.border.opacity(0.85) : Color.clear, lineWidth: 0.7)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(NativeFooterIconPressStyle())
+        .help(helpText)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+private struct NativeFooterIconPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.93 : 1.0)
+            .opacity(configuration.isPressed ? 0.75 : 1.0)
+            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+    }
+}
+
 /// Interactive slim macOS switch supporting both click and smooth horizontal drag/slide.
 struct NativeSlidingSwitchStyle: ToggleStyle {
     var onColor: Color = SesameTheme.green

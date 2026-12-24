@@ -6,14 +6,17 @@ import SuoCore
 struct MenuBarContentView: View {
     @ObservedObject var coordinator: AppCoordinator
     @Environment(\.openWindow) private var openWindow
+    @State private var refreshSpinDegrees: Double = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 10) {
             headerSection
             mainGroupedContent
             footerSection
         }
-        .padding(14)
+        .padding(.top, 14)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 10)
         .frame(width: 348)
         .fixedSize(horizontal: false, vertical: true)
         .background(
@@ -143,30 +146,6 @@ struct MenuBarContentView: View {
             )
             .padding(.horizontal, 13)
             .padding(.vertical, 11)
-
-            NativeHairline()
-
-            // E. Primary Actions (Soft-fill + Outlined)
-            HStack(spacing: 8) {
-                Button {
-                    openSettingsWindow(tab: .pairing)
-                } label: {
-                    Text("扫码配对与设置")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(NativeSoftButtonStyle())
-
-                Button {
-                    coordinator.runSelfTestLockAndUnlock()
-                } label: {
-                    Text(coordinator.isRunningSelfTest ? "自检中..." : "自检开关门")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(NativeOutlineButtonStyle())
-                .disabled(coordinator.isRunningSelfTest)
-            }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 12)
         }
     }
 
@@ -214,7 +193,7 @@ struct MenuBarContentView: View {
         .background(SesameTheme.tint(for: alert.severity))
     }
 
-    // MARK: - 3. Single-Line Footer
+    // MARK: - 3. Single-Line Footer Toolbar
 
     private var footerSection: some View {
         HStack(spacing: 0) {
@@ -244,15 +223,38 @@ struct MenuBarContentView: View {
 
             Spacer()
 
-            Button("退出") {
-                NSApplication.shared.terminate(nil)
+            HStack(spacing: 3) {
+                NativeFooterIconButton(
+                    systemName: "arrow.clockwise",
+                    helpText: "刷新信号与连接",
+                    spinDegrees: refreshSpinDegrees
+                ) {
+                    withAnimation(.easeInOut(duration: 0.55)) {
+                        refreshSpinDegrees += 360
+                    }
+                    coordinator.refreshSystemPermissionsAndStatus()
+                    if coordinator.config.hasCompanionSecret {
+                        coordinator.retryCompanionConnection()
+                    }
+                }
+
+                NativeFooterIconButton(
+                    systemName: "gearshape",
+                    helpText: "扫码配对与设置"
+                ) {
+                    openSettingsWindow(tab: .pairing)
+                }
+
+                NativeFooterIconButton(
+                    systemName: "power",
+                    helpText: "退出芝麻开门",
+                    hoverTint: SesameTheme.red
+                ) {
+                    NSApplication.shared.terminate(nil)
+                }
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(SesameTheme.textSecondary)
         }
-        .padding(.horizontal, 4)
-        .padding(.top, 1)
+        .padding(.horizontal, 2)
     }
 
     // MARK: - Actions

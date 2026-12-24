@@ -113,9 +113,6 @@ public partial class TrayFlyoutWindow : Window
         StyleSegmentButton(PresetMediumBtn, s.Config.DistancePreset == DistancePreset.Medium);
         StyleSegmentButton(PresetFarBtn, s.Config.DistancePreset == DistancePreset.Far);
 
-        SelfTestBtn.Content = s.IsRunningSelfTest ? "自检中..." : "自检开关门";
-        SelfTestBtn.IsEnabled = !s.IsRunningSelfTest;
-
         bool pausedTemp = s.State.Kind == ProximityStateKind.PausedTemporary;
         ResumeBtn.Visibility = pausedTemp ? Visibility.Visible : Visibility.Collapsed;
         PowerBadgeText.Visibility = pausedTemp ? Visibility.Collapsed : Visibility.Visible;
@@ -226,8 +223,17 @@ public partial class TrayFlyoutWindow : Window
 
     private void OpenSettingsBtn_Click(object sender, RoutedEventArgs e) => _openSettings(0);
 
-    private async void SelfTestBtn_Click(object sender, RoutedEventArgs e) =>
-        await _backend.SendCommandAsync(new PipeCommandRequest { Action = "SELF_TEST" });
+    private async void RefreshConnBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_backend.Latest.Config.HasCompanionSecret)
+        {
+            await _backend.SendCommandAsync(new PipeCommandRequest { Action = "RETRY_CONNECTION" });
+        }
+        else
+        {
+            await _backend.SendCommandAsync(new PipeCommandRequest { Action = "GET_STATUS" });
+        }
+    }
 
     private async void ResumeBtn_Click(object sender, RoutedEventArgs e) =>
         await _backend.SendCommandAsync(new PipeCommandRequest { Action = "RESUME" });
