@@ -15,7 +15,14 @@ struct MenuBarContentView: View {
         }
         .padding(14)
         .frame(width: 348)
-        .background(SesameTheme.canvasBg)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(
+            GeometryReader { proxy in
+                MenuBarWindowAutoFitter(targetSize: proxy.size)
+            }
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(SesameTheme.canvasBg.ignoresSafeArea(.all))
         .onAppear {
             coordinator.refreshSystemPermissionsAndStatus()
         }
@@ -270,6 +277,71 @@ struct MenuBarContentView: View {
         coordinator.selectedSettingsTab = tab
         NSApp.activate(ignoringOtherApps: true)
         openWindow(id: "settings")
+    }
+}
+
+private struct MenuBarWindowAutoFitter: NSViewRepresentable {
+    let targetSize: CGSize
+
+    final class HelperView: NSView {
+        var desiredSize: CGSize = .zero
+        private var windowObserver: NSObjectProtocol?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let obs = windowObserver {
+                NotificationCenter.default.removeObserver(obs)
+                windowObserver = nil
+            }
+            guard let win = window else { return }
+            applyFit(to: win)
+            windowObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: win,
+                queue: .main
+            ) { [weak self, weak win] _ in
+                guard let self, let win else { return }
+                self.applyFit(to: win)
+            }
+        }
+
+        deinit {
+            if let obs = windowObserver {
+                NotificationCenter.default.removeObserver(obs)
+            }
+        }
+
+        func applyFit(to window: NSWindow) {
+            guard desiredSize.width > 100, desiredSize.height > 80 else { return }
+            let target = NSSize(width: ceil(desiredSize.width), height: ceil(desiredSize.height))
+            let current = window.contentLayoutRect.size
+            if abs(current.width - target.width) < 0.5, abs(current.height - target.height) < 0.5 {
+                return
+            }
+            let oldFrame = window.frame
+            let newFrameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: target)).size
+            let newOriginY = oldFrame.maxY - newFrameSize.height
+            window.setFrame(
+                NSRect(x: oldFrame.origin.x, y: newOriginY, width: newFrameSize.width, height: newFrameSize.height),
+                display: true,
+                animate: false
+            )
+        }
+    }
+
+    func makeNSView(context: Context) -> HelperView {
+        let v = HelperView()
+        v.desiredSize = targetSize
+        return v
+    }
+
+    func updateNSView(_ nsView: HelperView, context: Context) {
+        nsView.desiredSize = targetSize
+        if let win = nsView.window {
+            DispatchQueue.main.async {
+                nsView.applyFit(to: win)
+            }
+        }
     }
 }
 
