@@ -225,36 +225,6 @@ struct MenuBarContentView: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                HStack(spacing: 10) {
-                    Button {
-                        coordinator.pauseFor(minutes: 30)
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "pause.circle")
-                                .font(.system(size: 11))
-                            Text("暂停 30 分")
-                        }
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        coordinator.pauseFor(minutes: 60)
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "clock")
-                                .font(.system(size: 11))
-                            Text("暂停 1 小时")
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-                .font(.system(size: 11))
-                .foregroundStyle(SesameTheme.textSecondary)
-            }
-
-            Spacer()
-
-            HStack(spacing: 10) {
                 HStack(spacing: 3) {
                     Image(systemName: coordinator.powerStatusBadge.contains("电源") ? "bolt.fill" : "battery.75")
                         .font(.system(size: 10))
@@ -263,14 +233,16 @@ struct MenuBarContentView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(SesameTheme.textMuted)
                 .lineLimit(1)
-
-                Button("退出") {
-                    NSApplication.shared.terminate(nil)
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(SesameTheme.textSecondary)
             }
+
+            Spacer()
+
+            Button("退出") {
+                NSApplication.shared.terminate(nil)
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(SesameTheme.textSecondary)
         }
         .padding(.horizontal, 4)
         .padding(.top, 1)

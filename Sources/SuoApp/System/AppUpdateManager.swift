@@ -162,6 +162,12 @@ public final class AppUpdateManager: ObservableObject {
                     }
                     _ = try? Self.runTool("/usr/bin/xattr", arguments: ["-cr", candidate.path])
                     try Self.runTool("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", candidate.path])
+
+                    // If this Mac has installed a local fixed signing identity, re-sign seamlessly so
+                    // Login Keychain ACL and Accessibility TCC permissions survive the upgrade!
+                    if let localFingerprint = LocalSigningManager.findValidIdentityFingerprint() {
+                        try LocalSigningManager.resignAppBundle(at: candidate, withFingerprint: localFingerprint)
+                    }
                     return candidate
                 }.value
 

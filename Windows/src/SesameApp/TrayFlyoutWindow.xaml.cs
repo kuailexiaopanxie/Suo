@@ -117,8 +117,8 @@ public partial class TrayFlyoutWindow : Window
         SelfTestBtn.IsEnabled = !s.IsRunningSelfTest;
 
         bool pausedTemp = s.State.Kind == ProximityStateKind.PausedTemporary;
-        PauseButtonsPanel.Visibility = pausedTemp ? Visibility.Collapsed : Visibility.Visible;
         ResumeBtn.Visibility = pausedTemp ? Visibility.Visible : Visibility.Collapsed;
+        PowerBadgeText.Visibility = pausedTemp ? Visibility.Collapsed : Visibility.Visible;
         PowerBadgeText.Text = s.PowerStatusBadge;
     }
 
@@ -228,12 +228,6 @@ public partial class TrayFlyoutWindow : Window
 
     private async void SelfTestBtn_Click(object sender, RoutedEventArgs e) =>
         await _backend.SendCommandAsync(new PipeCommandRequest { Action = "SELF_TEST" });
-
-    private async void Pause30Btn_Click(object sender, RoutedEventArgs e) =>
-        await _backend.SendCommandAsync(new PipeCommandRequest { Action = "PAUSE_MINUTES", IntArg = 30 });
-
-    private async void Pause60Btn_Click(object sender, RoutedEventArgs e) =>
-        await _backend.SendCommandAsync(new PipeCommandRequest { Action = "PAUSE_MINUTES", IntArg = 60 });
 
     private async void ResumeBtn_Click(object sender, RoutedEventArgs e) =>
         await _backend.SendCommandAsync(new PipeCommandRequest { Action = "RESUME" });

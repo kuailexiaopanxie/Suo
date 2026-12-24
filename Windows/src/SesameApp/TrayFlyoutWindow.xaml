@@ -217,17 +217,10 @@
 
             <!-- 3. Single-Line Compact Footer -->
             <DockPanel Margin="4,10,4,0">
-                <StackPanel x:Name="PauseButtonsPanel" Orientation="Horizontal" DockPanel.Dock="Left">
-                    <Button Content="暂停 30 分" Style="{StaticResource GhostTextButtonStyle}" Margin="0,0,10,0" Click="Pause30Btn_Click" />
-                    <Button Content="暂停 1 小时" Style="{StaticResource GhostTextButtonStyle}" Click="Pause60Btn_Click" />
-                </StackPanel>
+                <Button Content="退出" DockPanel.Dock="Right" Style="{StaticResource GhostTextButtonStyle}" FontWeight="Medium" Click="ExitBtn_Click" />
                 <Button x:Name="ResumeBtn" Content="恢复守护" Style="{StaticResource GhostTextButtonStyle}"
                         FontWeight="SemiBold" Visibility="Collapsed" DockPanel.Dock="Left" Click="ResumeBtn_Click" />
-
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                    <TextBlock x:Name="PowerBadgeText" Text="外接电源" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
-                    <Button Content="退出" Style="{StaticResource GhostTextButtonStyle}" FontWeight="Medium" Click="ExitBtn_Click" />
-                </StackPanel>
+                <TextBlock x:Name="PowerBadgeText" Text="外接电源" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" />
             </DockPanel>
         </StackPanel>
     </Border>
