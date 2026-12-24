@@ -13,24 +13,35 @@ public enum AppUpdatePhase: Equatable {
     case failed(String)
 }
 
-/// Lightweight native macOS updater powered by GitHub Releases `update-manifest.json`
-/// with strict HTTPS host allowlist, streaming SHA-256 verification, atomic rollback replacement,
-/// and zero background polling overhead (delayed startup check, at most once per 12 hours).
+/// Native macOS updater powered by GitHub Releases `update-manifest.json`:
+/// - Delayed startup check (8s after launch, 30-min dedup) + low-overhead 4h periodic check
+/// - High-speed native `URLSessionDownloadDelegate` with live progress
+/// - Strict HTTPS host allowlist + streaming SHA-256 verification + codesign check
+/// - SIGHUP-proof detached `nohup` + `ditto` atomic swap with automatic rollback & log (`/tmp/opensesame_update.log`)
 @MainActor
 public final class AppUpdateManager: ObservableObject {
     private static let autoCheckKey = "com.suo.update.autoCheckEnabled"
     private static let lastAutoCheckKey = "com.suo.update.lastAutoCheckTimestamp"
-    private static let autoCheckIntervalSeconds: TimeInterval = 12 * 3600
+    private static let cachedManifestKey = "com.suo.update.cachedManifestJSON"
+    private static let startupDedupIntervalSeconds: TimeInterval = 30 * 60
+    private static let periodicCheckIntervalSeconds: TimeInterval = 4 * 3600
 
     @Published public private(set) var phase: AppUpdatePhase = .idle
     @Published public var autoCheckEnabled: Bool {
         didSet {
             UserDefaults.standard.set(autoCheckEnabled, forKey: Self.autoCheckKey)
+            if autoCheckEnabled {
+                startPeriodicTimerIfNeeded()
+            } else {
+                periodicTimer?.invalidate()
+                periodicTimer = nil
+            }
         }
     }
 
     public let currentVersion: String
     private var activeTask: Task<Void, Never>?
+    private var periodicTimer: Timer?
 
     public init() {
         let infoVer = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -40,6 +51,7 @@ public final class AppUpdateManager: ObservableObject {
         } else {
             self.autoCheckEnabled = UserDefaults.standard.bool(forKey: Self.autoCheckKey)
         }
+        restoreCachedUpdateIfStillNewer()
     }
 
     public var availableManifest: AppUpdateManifest? {
@@ -54,17 +66,49 @@ public final class AppUpdateManager: ObservableObject {
         }
     }
 
-    /// Runs a single silent check ~12s after launch if auto-check is enabled and 12h have elapsed.
+    /// Runs a silent check ~8s after launch (skipping only if checked within the last 30 min)
+    /// and schedules a low-overhead 4-hour periodic check while the menu bar app stays running.
     public func scheduleStartupCheckIfNeeded() {
         guard autoCheckEnabled else { return }
+        startPeriodicTimerIfNeeded()
+
         let last = UserDefaults.standard.double(forKey: Self.lastAutoCheckKey)
-        if last > 0, Date().timeIntervalSince1970 - last < Self.autoCheckIntervalSeconds {
+        let recentlyChecked = last > 0 && Date().timeIntervalSince1970 - last < Self.startupDedupIntervalSeconds
+        if recentlyChecked && availableManifest != nil {
             return
         }
+
         Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
             guard let self, self.autoCheckEnabled else { return }
             self.checkForUpdates(userInitiated: false)
+        }
+    }
+
+    private func startPeriodicTimerIfNeeded() {
+        guard periodicTimer == nil, autoCheckEnabled else { return }
+        let timer = Timer(timeInterval: Self.periodicCheckIntervalSeconds, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.autoCheckEnabled, !self.isBusy else { return }
+                self.checkForUpdates(userInitiated: false)
+            }
+        }
+        timer.tolerance = 600 // 10-min coalescing window for zero idle power overhead
+        RunLoop.main.add(timer, forMode: .common)
+        periodicTimer = timer
+    }
+
+    private func restoreCachedUpdateIfStillNewer() {
+        guard let data = UserDefaults.standard.data(forKey: Self.cachedManifestKey),
+              let manifest = try? JSONDecoder().decode(AppUpdateManifest.self, from: data) else {
+            return
+        }
+        if manifest.isNewerThan(currentVersion: currentVersion),
+           let asset = manifest.macosArm64,
+           asset.isTrustedAndValid {
+            self.phase = .available(manifest)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.cachedManifestKey)
         }
     }
 
@@ -84,9 +128,17 @@ public final class AppUpdateManager: ObservableObject {
                 if manifest.isNewerThan(currentVersion: self.currentVersion),
                    let asset = manifest.macosArm64,
                    asset.isTrustedAndValid {
+                    if let encoded = try? JSONEncoder().encode(manifest) {
+                        UserDefaults.standard.set(encoded, forKey: Self.cachedManifestKey)
+                    }
                     self.phase = .available(manifest)
-                } else if userInitiated {
-                    self.phase = .upToDate(Date())
+                } else {
+                    UserDefaults.standard.removeObject(forKey: Self.cachedManifestKey)
+                    if userInitiated {
+                        self.phase = .upToDate(Date())
+                    } else if case .available = self.phase {
+                        self.phase = .idle
+                    }
                 }
             } catch {
                 if userInitiated {
@@ -130,7 +182,7 @@ public final class AppUpdateManager: ObservableObject {
                 try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
                 let zipURL = workDir.appendingPathComponent("OpenSesame-macOS-arm64.zip")
 
-                try await Self.downloadFileWithProgress(from: downloadURL, to: zipURL) { [weak self] progress in
+                try await Self.downloadFileFast(from: downloadURL, to: zipURL) { [weak self] progress in
                     Task { @MainActor in
                         self?.phase = .downloading(version: targetVersion, progress: progress)
                     }
@@ -165,35 +217,43 @@ public final class AppUpdateManager: ObservableObject {
                     return candidate
                 }.value
 
-                // 3. Stage atomic swap helper script and hand off before terminating
+                // 3. Stage SIGHUP-proof atomic swap script (ditto + rollback + diagnostic log)
                 let scriptURL = workDir.appendingPathComponent("apply_update.sh")
                 let swapScript = """
                 #!/bin/sh
-                set -e
+                trap '' HUP INT TERM
+                LOG="/tmp/opensesame_update.log"
                 OLD_PID="$1"
                 SRC_APP="$2"
                 DST_APP="$3"
                 WORK_DIR="$4"
                 BACKUP_APP="${DST_APP}.suo_backup"
 
+                echo "[$(date)] Starting OpenSesame update: pid=$OLD_PID dst=$DST_APP" >> "$LOG"
+
                 i=0
-                while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 50 ]; do
+                while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 75 ]; do
                   sleep 0.2
                   i=$((i + 1))
                 done
 
                 rm -rf "$BACKUP_APP"
                 if [ -d "$DST_APP" ]; then
-                  mv "$DST_APP" "$BACKUP_APP"
+                  if ! mv "$DST_APP" "$BACKUP_APP" 2>>"$LOG"; then
+                    echo "[$(date)] Failed to move old app aside" >> "$LOG"
+                    exit 1
+                  fi
                 fi
 
-                if mv "$SRC_APP" "$DST_APP"; then
+                if /usr/bin/ditto "$SRC_APP" "$DST_APP" 2>>"$LOG"; then
                   rm -rf "$BACKUP_APP"
                   /usr/bin/xattr -cr "$DST_APP" 2>/dev/null || true
-                  open -n "$DST_APP"
+                  echo "[$(date)] Replaced cleanly, relaunching $DST_APP" >> "$LOG"
+                  /usr/bin/open -n "$DST_APP" >> "$LOG" 2>&1
                 else
+                  echo "[$(date)] Copy failed, rolling back backup" >> "$LOG"
                   if [ -d "$BACKUP_APP" ]; then
-                    mv "$BACKUP_APP" "$DST_APP"
+                    mv "$BACKUP_APP" "$DST_APP" 2>>"$LOG"
                   fi
                   exit 1
                 fi
@@ -205,18 +265,20 @@ public final class AppUpdateManager: ObservableObject {
 
                 let pidStr = String(ProcessInfo.processInfo.processIdentifier)
                 let parentDir = currentAppURL.deletingLastPathComponent().path
+                let quotedArgs = [scriptURL.path, pidStr, extractedApp.path, currentAppURL.path, workDir.path]
+                    .map { Self.shellQuote($0) }
+                    .joined(separator: " ")
+
                 if FileManager.default.isWritableFile(atPath: parentDir) {
                     let proc = Process()
                     proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-                    proc.arguments = [scriptURL.path, pidStr, extractedApp.path, currentAppURL.path, workDir.path]
+                    proc.arguments = ["-c", "/usr/bin/nohup /bin/sh \(quotedArgs) >/dev/null 2>&1 &"]
                     proc.standardOutput = FileHandle.nullDevice
                     proc.standardError = FileHandle.nullDevice
                     try proc.run()
+                    proc.waitUntilExit()
                 } else {
-                    let quotedCmd = [scriptURL.path, pidStr, extractedApp.path, currentAppURL.path, workDir.path]
-                        .map { Self.shellQuote($0) }
-                        .joined(separator: " ")
-                    let appleScript = "do shell script \"/bin/sh \" & \(Self.appleScriptQuote(quotedCmd)) & \" >/dev/null 2>&1 &\" with administrator privileges"
+                    let appleScript = "do shell script \"/usr/bin/nohup /bin/sh \" & \(Self.appleScriptQuote(quotedArgs)) & \" >/dev/null 2>&1 &\" with administrator privileges"
                     let proc = Process()
                     proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
                     proc.arguments = ["-e", appleScript]
@@ -229,6 +291,7 @@ public final class AppUpdateManager: ObservableObject {
                     }
                 }
 
+                UserDefaults.standard.removeObject(forKey: Self.cachedManifestKey)
                 NSApplication.shared.terminate(nil)
             } catch {
                 try? FileManager.default.removeItem(at: workDir)
@@ -243,7 +306,7 @@ public final class AppUpdateManager: ObservableObject {
         guard let url = URL(string: AppUpdateConstants.manifestURLString) else {
             throw URLError(.badURL)
         }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         request.setValue("OpenSesame-macOS", forHTTPHeaderField: "User-Agent")
 
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -257,50 +320,87 @@ public final class AppUpdateManager: ObservableObject {
         return try JSONDecoder().decode(AppUpdateManifest.self, from: data)
     }
 
-    private nonisolated static func downloadFileWithProgress(
+    private nonisolated static func downloadFileFast(
         from url: URL,
         to destination: URL,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
-        request.setValue("OpenSesame-macOS", forHTTPHeaderField: "User-Agent")
+        final class Delegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+            let destination: URL
+            let onProgress: @Sendable (Double) -> Void
+            var continuation: CheckedContinuation<Void, Error>?
+            var lastReported: Double = -1
+            var finished = false
 
-        let (asyncBytes, response) = try await URLSession.shared.bytes(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw NSError(domain: "AppUpdate", code: code,
-                          userInfo: [NSLocalizedDescriptionKey: "下载失败（HTTP \(code)）"])
-        }
+            init(destination: URL, onProgress: @escaping @Sendable (Double) -> Void) {
+                self.destination = destination
+                self.onProgress = onProgress
+            }
 
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: destination)
-        defer { try? handle.close() }
+            func finish(_ result: Result<Void, Error>) {
+                guard !finished else { return }
+                finished = true
+                continuation?.resume(with: result)
+                continuation = nil
+            }
 
-        let totalExpected = http.expectedContentLength
-        var received: Int64 = 0
-        var buffer = Data()
-        buffer.reserveCapacity(65_536)
-        var lastReported: Double = -1
+            func urlSession(
+                _ session: URLSession,
+                downloadTask: URLSessionDownloadTask,
+                didWriteData bytesWritten: Int64,
+                totalBytesWritten: Int64,
+                totalBytesExpectedToWrite: Int64
+            ) {
+                guard totalBytesExpectedToWrite > 0 else { return }
+                let pct = min(0.99, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+                if pct - lastReported >= 0.03 {
+                    lastReported = pct
+                    onProgress(pct)
+                }
+            }
 
-        for try await byte in asyncBytes {
-            buffer.append(byte)
-            if buffer.count >= 65_536 {
-                try handle.write(contentsOf: buffer)
-                received += Int64(buffer.count)
-                buffer.removeAll(keepingCapacity: true)
-                if totalExpected > 0 {
-                    let pct = min(0.99, Double(received) / Double(totalExpected))
-                    if pct - lastReported >= 0.03 {
-                        lastReported = pct
-                        onProgress(pct)
-                    }
+            func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+                if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
+                    finish(.failure(NSError(
+                        domain: "AppUpdate",
+                        code: http.statusCode,
+                        userInfo: [NSLocalizedDescriptionKey: "下载失败（HTTP \(http.statusCode)）"]
+                    )))
+                    return
+                }
+                do {
+                    try? FileManager.default.removeItem(at: destination)
+                    try FileManager.default.moveItem(at: location, to: destination)
+                    onProgress(1.0)
+                    finish(.success(()))
+                } catch {
+                    finish(.failure(error))
+                }
+            }
+
+            func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+                if let error {
+                    finish(.failure(error))
+                } else if !finished {
+                    finish(.failure(URLError(.unknown)))
                 }
             }
         }
-        if !buffer.isEmpty {
-            try handle.write(contentsOf: buffer)
+
+        let delegate = Delegate(destination: destination, onProgress: onProgress)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 180
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
+        request.setValue("OpenSesame-macOS", forHTTPHeaderField: "User-Agent")
+
+        try await withCheckedThrowingContinuation { cont in
+            delegate.continuation = cont
+            session.downloadTask(with: request).resume()
         }
-        onProgress(1.0)
     }
 
     private nonisolated static func computeFileSHA256(at url: URL) throws -> String {

@@ -40,10 +40,12 @@ public sealed class AppUpdateManager : IDisposable
     private const string PrefKeyPath = @"Software\OpenSesame";
     private const string AutoCheckValueName = "AutoCheckUpdates";
     private const string LastAutoCheckValueName = "LastAutoCheckUnix";
-    private const long AutoCheckIntervalSeconds = 12 * 3600;
+    private const long StartupDedupSeconds = 30 * 60;
+    private static readonly TimeSpan PeriodicCheckInterval = TimeSpan.FromHours(4);
 
     private readonly HttpClient _http;
     private readonly SemaphoreSlim _opLock = new(1, 1);
+    private System.Threading.Timer? _periodicTimer;
 
     public string CurrentVersion { get; }
     public AppUpdateState State { get; private set; } = new(UpdatePhaseKind.Idle);
@@ -84,13 +86,19 @@ public sealed class AppUpdateManager : IDisposable
     public void ScheduleStartupCheckIfNeeded()
     {
         if (!AutoCheckEnabled) return;
+        _periodicTimer ??= new System.Threading.Timer(
+            state => { if (AutoCheckEnabled && !IsBusy) _ = CheckForUpdatesAsync(userInitiated: false); },
+            null,
+            PeriodicCheckInterval,
+            PeriodicCheckInterval);
+
         long lastUnix = ReadLastAutoCheckUnix();
         long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        if (lastUnix > 0 && nowUnix - lastUnix < AutoCheckIntervalSeconds) return;
+        if (lastUnix > 0 && nowUnix - lastUnix < StartupDedupSeconds) return;
 
         _ = Task.Run(async () =>
         {
-            await Task.Delay(TimeSpan.FromSeconds(12));
+            await Task.Delay(TimeSpan.FromSeconds(8));
             if (AutoCheckEnabled)
             {
                 await CheckForUpdatesAsync(userInitiated: false);
@@ -394,6 +402,7 @@ public sealed class AppUpdateManager : IDisposable
 
     public void Dispose()
     {
+        _periodicTimer?.Dispose();
         _http.Dispose();
         _opLock.Dispose();
     }
