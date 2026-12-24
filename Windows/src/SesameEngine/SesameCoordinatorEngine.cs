@@ -75,6 +75,7 @@ public sealed class SesameCoordinatorEngine : IDisposable
         if (runningInSystemService)
         {
             _credBridge = new CredentialProviderPipeBridge();
+            _credBridge.ProviderEventReceived += OnCredProviderTelemetry;
         }
         WireCallbacks();
     }
@@ -100,7 +101,7 @@ public sealed class SesameCoordinatorEngine : IDisposable
     {
         _gattServer.ResetFilter();
         _gattServer.TriggerImmediateChallenge();
-        bool locked = _powerMonitor.IsActiveSessionLocked();
+        bool locked = _powerMonitor.IsActiveSessionLocked(_runningInSystemService);
         lock (_lock)
         {
             _fsm.HandleSystemDidWake(locked);
@@ -111,6 +112,7 @@ public sealed class SesameCoordinatorEngine : IDisposable
 
     public void NotifySessionLocked()
     {
+        _powerMonitor.SetScmSessionLockedHint(true);
         if (_isRunningSelfTest) return;
         lock (_lock)
         {
@@ -126,6 +128,7 @@ public sealed class SesameCoordinatorEngine : IDisposable
 
     public void NotifySessionUnlocked()
     {
+        _powerMonitor.SetScmSessionLockedHint(false);
         _powerMonitor.ReleaseStandbyAssertion();
         lock (_lock)
         {
@@ -144,7 +147,9 @@ public sealed class SesameCoordinatorEngine : IDisposable
             var diag = _gattServer.GetDiagnosticsSnapshot() with
             {
                 IsRunningInSystemService = _runningInSystemService,
-                IsCredentialProviderRegistered = _powerMonitor.IsCredentialProviderRegistered()
+                IsCredentialProviderRegistered = _powerMonitor.IsCredentialProviderRegistered(),
+                ConnectedCredProviderCount = _credBridge?.ConnectedClientCount ?? 0,
+                LastCredProviderStatus = _credBridge?.LastProviderStatus
             };
 
             return new EngineStatusSnapshot
@@ -243,7 +248,7 @@ public sealed class SesameCoordinatorEngine : IDisposable
                     return new PipeCommandResponse { Ok = true, Status = GetSnapshot() };
 
                 case "RESET_CIRCUIT_BREAKER":
-                    lock (_lock) _fsm.ResetCircuitBreaker(_powerMonitor.IsActiveSessionLocked());
+                    lock (_lock) _fsm.ResetCircuitBreaker(_powerMonitor.IsActiveSessionLocked(_runningInSystemService));
                     NotifySnapshotChanged();
                     return new PipeCommandResponse { Ok = true, Status = GetSnapshot() };
 
@@ -328,7 +333,7 @@ public sealed class SesameCoordinatorEngine : IDisposable
         {
             if (_fsm.State.Kind == ProximityStateKind.CircuitBroken)
             {
-                _fsm.ResetCircuitBreaker(_powerMonitor.IsActiveSessionLocked());
+                _fsm.ResetCircuitBreaker(_powerMonitor.IsActiveSessionLocked(_runningInSystemService));
             }
         }
         NotifySnapshotChanged();
@@ -634,7 +639,7 @@ public sealed class SesameCoordinatorEngine : IDisposable
 
         _gattServer.FaceIdUnlockRequested += (filteredRssi, _phoneName) =>
         {
-            if (!_powerMonitor.IsActiveSessionLocked()) return;
+            if (!_powerMonitor.IsActiveSessionLocked(_runningInSystemService)) return;
             double minThreshold;
             lock (_lock) minThreshold = _config.LockThresholdRssi - 6.0;
             if (filteredRssi < minThreshold) return;
@@ -695,7 +700,7 @@ public sealed class SesameCoordinatorEngine : IDisposable
         if (_isRunningSelfTest) return;
 
         var now = DateTimeOffset.UtcNow;
-        bool locked = _powerMonitor.IsActiveSessionLocked();
+        bool locked = _powerMonitor.IsActiveSessionLocked(_runningInSystemService);
         double hidIdle = _powerMonitor.GetHidIdleSeconds(_runningInSystemService);
 
         ProximityAction action;
@@ -807,6 +812,67 @@ public sealed class SesameCoordinatorEngine : IDisposable
         }
     }
 
+    private void OnCredProviderTelemetry(CredProviderTelemetryEvent ev)
+    {
+        AppendUnlockLog($"CredProvider evt={ev.EventType} cpus={ev.Cpus} dom={ev.Domain} user={ev.User} sid={ev.HasSid} nt={ev.NtStatusHex} sub={ev.SubStatusHex}");
+        if (ev.EventType == "RESULT")
+        {
+            var (ok, message) = DescribeWindowsAuthResult(ev.NtStatusHex, ev.SubStatusHex);
+            lock (_lock)
+            {
+                _lastUnlockSucceeded = ok;
+                _lastUnlockOutcomeText = message;
+            }
+        }
+        NotifySnapshotChanged();
+    }
+
+    private static (bool Success, string Message) DescribeWindowsAuthResult(string? ntHex, string? subHex)
+    {
+        string nt = (ntHex ?? "").ToUpperInvariant();
+        string sub = (subHex ?? "").ToUpperInvariant();
+        if (nt is "0X00000000" or "0")
+        {
+            return (true, $"自动解锁成功（{DateTime.Now:HH:mm:ss}）");
+        }
+        if (nt == "0XC000006A" || sub == "0XC000006A")
+        {
+            return (false, "Windows 登录密码不正确，请核对本地账户密码（非 Windows Hello PIN 码）");
+        }
+        if (nt == "0XC000006D")
+        {
+            return (false, $"Windows 账户名或密码验证失败（{nt}/{sub}）");
+        }
+        if (nt == "0XC000006E" || sub == "0XC000006E")
+        {
+            return (false, "Windows 账户策略限制登录（如空密码限制），请检查本机账户密码策略");
+        }
+        if (nt == "0XC0000234" || sub == "0XC0000234")
+        {
+            return (false, "Windows 账户已被临时锁定，请先手动解锁后再试");
+        }
+        return (false, $"Windows 锁屏认证未通过（{nt}/{sub}）");
+    }
+
+    private void AppendUnlockLog(string message)
+    {
+        if (!_runningInSystemService) return;
+        try
+        {
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "OpenSesame");
+            Directory.CreateDirectory(dir);
+            string path = Path.Combine(dir, "service-unlock.log");
+            if (File.Exists(path) && new FileInfo(path).Length > 256 * 1024)
+            {
+                File.Delete(path);
+            }
+            File.AppendAllText(path, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}\r\n");
+        }
+        catch { }
+    }
+
     private async Task ExecuteWakeAndUnlockAsync()
     {
         lock (_lock)
@@ -819,7 +885,7 @@ public sealed class SesameCoordinatorEngine : IDisposable
 
         try
         {
-            _powerMonitor.WakeDisplay();
+            _powerMonitor.WakeDisplay(_runningInSystemService);
 
             UnlockMode mode;
             lock (_lock) mode = _config.UnlockMode;
@@ -856,21 +922,53 @@ public sealed class SesameCoordinatorEngine : IDisposable
                 return;
             }
 
-            // Allow LogonUI brief settle window after display wake
-            await Task.Delay(350);
-            bool sent = await _credBridge.TryDispatchUnlockAsync(cred);
-            lock (_lock)
+            long beforeSeq = _credBridge.CaptureResultSequence();
+            AppendUnlockLog($"Dispatching unlock for account='{cred.Domain}\\{cred.Username}' connectedClients={_credBridge.ConnectedClientCount}");
+
+            // Wait up to 4.0s for LogonUI's SesameCredProvider.dll to wake and connect over SYSTEM pipe
+            bool sent = await _credBridge.TryDispatchUnlockAsync(cred, waitForClientTimeoutMs: 4000);
+            if (!sent)
             {
-                if (sent)
-                {
-                    _lastUnlockSucceeded = true;
-                    _lastUnlockOutcomeText = $"已通过解锁插件完成授权（{DateTime.Now:HH:mm:ss}）";
-                }
-                else
+                AppendUnlockLog("Unlock dispatch failed: no LogonUI CredProvider pipe connected within 4000ms");
+                lock (_lock)
                 {
                     _lastUnlockSucceeded = false;
-                    _lastUnlockOutcomeText = "锁屏解锁插件未响应，请确认已安装模式 A 插件";
+                    _lastUnlockOutcomeText = "未检测到锁屏解锁插件连接，请重新运行 Install-ModeA-Admin.bat";
                 }
+                return;
+            }
+
+            // Briefly observe whether LogonUI reports an NTSTATUS result (or session unlocks)
+            var observeDeadline = DateTimeOffset.UtcNow.AddMilliseconds(1800);
+            while (DateTimeOffset.UtcNow < observeDeadline)
+            {
+                var res = _credBridge.TryGetResultSince(beforeSeq);
+                if (res is not null)
+                {
+                    var (ok, message) = DescribeWindowsAuthResult(res.NtStatusHex, res.SubStatusHex);
+                    lock (_lock)
+                    {
+                        _lastUnlockSucceeded = ok;
+                        _lastUnlockOutcomeText = message;
+                    }
+                    return;
+                }
+                if (!_powerMonitor.IsActiveSessionLocked(_runningInSystemService))
+                {
+                    lock (_lock)
+                    {
+                        _lastUnlockSucceeded = true;
+                        _lastUnlockOutcomeText = $"自动解锁成功（{DateTime.Now:HH:mm:ss}）";
+                    }
+                    return;
+                }
+                await Task.Delay(120);
+            }
+
+            lock (_lock)
+            {
+                _lastUnlockSucceeded = true;
+                _lastUnlockOutcomeText = $"已向锁屏插件发送解锁请求（{DateTime.Now:HH:mm:ss}）";
             }
         }
         finally

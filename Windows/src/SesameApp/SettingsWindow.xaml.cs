@@ -265,7 +265,10 @@ public partial class SettingsWindow : Window
             TechRssiText.Text = $"{(s.CurrentRawRssi?.ToString() ?? "未知")} dBm / {(s.CurrentFilteredRssi is double fr ? $"{fr:0.0} dBm" : "未知")}";
             TechWindowText.Text = $"{d.RssiWindowCapacity} 点中值 / {d.RssiWindowMaxAge:0.0}s（当前 {d.RssiActiveWindowCount} 样本）";
             TechThresholdText.Text = $"工位 {s.Config.CalibratedNearRssi:0} / 开门 {s.Config.UnlockThresholdRssi:0} / 关门 {s.Config.LockThresholdRssi:0} dBm";
-            TechServiceText.Text = $"服务 {(d.IsRunningInSystemService ? "已连接" : "未安装")} · CredProvider {(d.IsCredentialProviderRegistered ? "已注册" : "未注册")}";
+            string credTail = string.IsNullOrWhiteSpace(d.LastCredProviderStatus)
+                ? $"管道 {d.ConnectedCredProviderCount}"
+                : $"管道 {d.ConnectedCredProviderCount} · {d.LastCredProviderStatus}";
+            TechServiceText.Text = $"服务 {(d.IsRunningInSystemService ? "已连接" : "未安装")} · CredProvider {(d.IsCredentialProviderRegistered ? "已注册" : "未注册")}（{credTail}）";
             TechErrorText.Text = d.LastAuthFailure?.TechnicalDescription() ?? d.LastCommunicationError ?? "无（运行正常）";
         }
         finally

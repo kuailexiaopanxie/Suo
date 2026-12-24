@@ -1,12 +1,15 @@
 #pragma once
 
 #include <windows.h>
+#include <objbase.h>
 #include <credentialprovider.h>
 #include <ntsecapi.h>
 #include <propkey.h>
 #include <shlwapi.h>
 #include <strsafe.h>
 #include <atomic>
+#include <cstdio>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -30,6 +33,18 @@ enum SESAME_FIELD_ID
     SFI_NUM_FIELDS = 3
 };
 
+struct CredProviderSharedState
+{
+    std::mutex pipeWriteMutex;
+    HANDLE hActivePipe = INVALID_HANDLE_VALUE;
+    std::atomic<bool> hasPendingUnlock{ false };
+    std::atomic<bool> autoLogonPending{ false };
+
+    void SetActivePipe(HANDLE hPipe);
+    void ClearActivePipe(HANDLE hPipe);
+    void SendStatusLine(const std::string& jsonLine);
+};
+
 class SesameCredential final : public ICredentialProviderCredential2
 {
 public:
@@ -38,6 +53,7 @@ public:
 
     HRESULT Initialize(
         CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
+        std::shared_ptr<CredProviderSharedState> shared,
         const std::wstring& userSid,
         const std::wstring& domain,
         const std::wstring& username,
@@ -75,6 +91,7 @@ public:
 private:
     LONG _cRef = 1;
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus = CPUS_INVALID;
+    std::shared_ptr<CredProviderSharedState> _shared;
     ICredentialProviderCredentialEvents* _pCredEvents = nullptr;
     std::wstring _userSid;
     std::wstring _domain;
@@ -114,21 +131,30 @@ private:
         std::wstring qualifiedName;
     };
 
+    struct ResolvedAccount
+    {
+        std::wstring sid;
+        std::wstring domain;
+        std::wstring username;
+    };
+
     void StartPipeListener();
     void StopPipeListener();
     void PipeListenerLoop();
     void OnUnlockPayloadReceived(const std::string& jsonLine);
-    std::wstring ResolveUserSidLocked(const std::wstring& domain, const std::wstring& username) const;
+    void NotifyCredentialsChanged();
+    ResolvedAccount ResolveAccountLocked(const std::wstring& domain, const std::wstring& username) const;
 
     LONG _cRef = 1;
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus = CPUS_INVALID;
     std::mutex _mutex;
     ICredentialProviderEvents* _pEvents = nullptr;
     UINT_PTR _upAdviseContext = 0;
+    DWORD _gitCookie = 0;
 
+    std::shared_ptr<CredProviderSharedState> _shared;
     std::vector<UserSidEntry> _users;
     SesameCredential* _pCredential = nullptr;
-    bool _autoLogonPending = false;
 
     std::atomic<bool> _stopPipe{ false };
     std::thread _pipeThread;

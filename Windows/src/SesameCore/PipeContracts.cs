@@ -55,6 +55,8 @@ public sealed record CompanionDiagnosticSnapshot
     public double? RecentSpreadDb { get; init; }
     public bool IsRunningInSystemService { get; init; }
     public bool IsCredentialProviderRegistered { get; init; }
+    public int ConnectedCredProviderCount { get; init; }
+    public string? LastCredProviderStatus { get; init; }
 }
 
 public sealed record EngineStatusSnapshot

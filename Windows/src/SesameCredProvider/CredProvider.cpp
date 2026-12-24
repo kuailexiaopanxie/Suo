@@ -1,8 +1,19 @@
 #include "CredProvider.h"
-#include <vector>
 
 namespace
 {
+    std::mutex g_logMutex;
+
+    std::string WideToUtf8(const std::wstring& wide)
+    {
+        if (wide.empty()) return "";
+        int len = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+        if (len <= 0) return "";
+        std::string out(static_cast<size_t>(len), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), out.data(), len, nullptr, nullptr);
+        return out;
+    }
+
     std::wstring Utf8ToWide(const std::string& utf8)
     {
         if (utf8.empty()) return L"";
@@ -13,7 +24,78 @@ namespace
         return out;
     }
 
-    // Zero-dependency UTF-16 JSON field extractor supporting standard escapes + \uXXXX (for special password chars)
+    std::string JsonEscape(const std::string& input)
+    {
+        std::string out;
+        out.reserve(input.size() + 8);
+        for (char c : input)
+        {
+            switch (c)
+            {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\r': out += "\\r"; break;
+            case '\n': out += "\\n"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) >= 0x20) out.push_back(c);
+                break;
+            }
+        }
+        return out;
+    }
+
+    // Non-sensitive lifecycle diagnostic logger (NEVER logs passwords).
+    void AppendDiagLog(const std::string& msg)
+    {
+        std::lock_guard<std::mutex> lock(g_logMutex);
+        CreateDirectoryW(L"C:\\ProgramData\\OpenSesame", nullptr);
+        const wchar_t* logPath = L"C:\\ProgramData\\OpenSesame\\credprovider.log";
+
+        WIN32_FILE_ATTRIBUTE_DATA attrs{};
+        if (GetFileAttributesExW(logPath, GetFileExInfoStandard, &attrs) &&
+            attrs.nFileSizeHigh == 0 && attrs.nFileSizeLow > 256 * 1024)
+        {
+            DeleteFileW(logPath);
+        }
+
+        HANDLE hFile = CreateFileW(
+            logPath,
+            FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (hFile == INVALID_HANDLE_VALUE) return;
+
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        char prefix[64]{};
+        std::snprintf(
+            prefix,
+            sizeof(prefix),
+            "[%04u-%02u-%02u %02u:%02u:%02u.%03u] ",
+            st.wYear, st.wMonth, st.wDay,
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+
+        std::string line = std::string(prefix) + msg + "\r\n";
+        DWORD written = 0;
+        WriteFile(hFile, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+        CloseHandle(hFile);
+    }
+
+    std::wstring GetLocalComputerNameW()
+    {
+        wchar_t buf[MAX_COMPUTERNAME_LENGTH + 2]{};
+        DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
+        if (GetComputerNameW(buf, &size) && size > 0)
+        {
+            return std::wstring(buf, size);
+        }
+        return L"";
+    }
+
     int HexDigitValue(wchar_t ch)
     {
         if (ch >= L'0' && ch <= L'9') return ch - L'0';
@@ -22,6 +104,7 @@ namespace
         return -1;
     }
 
+    // Zero-dependency UTF-16 JSON field extractor supporting standard escapes + \uXXXX (for special password chars)
     std::wstring ExtractJsonWideField(const std::wstring& json, const std::wstring& key)
     {
         std::wstring needle = L"\"" + key + L"\"";
@@ -97,7 +180,8 @@ namespace
         return (st < 0) ? HRESULT_FROM_NT(st) : S_OK;
     }
 
-    // Packs a flat contiguous KERB_INTERACTIVE_UNLOCK_LOGON buffer with relative pointer offsets as required by LogonUI.
+    // Packs a flat contiguous KERB_INTERACTIVE_UNLOCK_LOGON buffer with relative byte offsets
+    // matching Microsoft's official SampleV2CredentialProvider KerbInteractiveUnlockLogonPack.
     HRESULT PackInteractiveUnlockLogon(
         CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
         const std::wstring& domain,
@@ -123,7 +207,7 @@ namespace
 
         size_t offset = headerSize;
 
-        // Domain
+        // Domain (never empty for local accounts; resolved via QualifiedUserName or GetComputerNameW)
         memcpy(buf + offset, domain.c_str(), domBytes);
         logon->Logon.LogonDomainName.Length = static_cast<USHORT>(domain.size() * sizeof(wchar_t));
         logon->Logon.LogonDomainName.MaximumLength = static_cast<USHORT>(domBytes);
@@ -147,6 +231,34 @@ namespace
         *pcbBuffer = static_cast<DWORD>(totalSize);
         return S_OK;
     }
+}
+
+// ============================================================================
+// CredProviderSharedState
+// ============================================================================
+
+void CredProviderSharedState::SetActivePipe(HANDLE hPipe)
+{
+    std::lock_guard<std::mutex> lock(pipeWriteMutex);
+    hActivePipe = hPipe;
+}
+
+void CredProviderSharedState::ClearActivePipe(HANDLE hPipe)
+{
+    std::lock_guard<std::mutex> lock(pipeWriteMutex);
+    if (hActivePipe == hPipe)
+    {
+        hActivePipe = INVALID_HANDLE_VALUE;
+    }
+}
+
+void CredProviderSharedState::SendStatusLine(const std::string& jsonLine)
+{
+    std::lock_guard<std::mutex> lock(pipeWriteMutex);
+    if (hActivePipe == INVALID_HANDLE_VALUE) return;
+    std::string payload = jsonLine + "\n";
+    DWORD written = 0;
+    WriteFile(hActivePipe, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr);
 }
 
 // ============================================================================
@@ -180,12 +292,14 @@ void SesameCredential::ClearSensitiveMemory()
 
 HRESULT SesameCredential::Initialize(
     CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
+    std::shared_ptr<CredProviderSharedState> shared,
     const std::wstring& userSid,
     const std::wstring& domain,
     const std::wstring& username,
     const std::wstring& password)
 {
     _cpus = cpus;
+    _shared = std::move(shared);
     _userSid = userSid;
     _domain = domain;
     _username = username;
@@ -236,7 +350,9 @@ IFACEMETHODIMP SesameCredential::UnAdvise()
 
 IFACEMETHODIMP SesameCredential::SetSelected(BOOL* pbAutoLogon)
 {
-    if (pbAutoLogon) *pbAutoLogon = !_password.empty();
+    bool autoLogon = !_password.empty() && _shared && _shared->autoLogonPending.load();
+    if (pbAutoLogon) *pbAutoLogon = autoLogon ? TRUE : FALSE;
+    AppendDiagLog(std::string("SetSelected pbAutoLogon=") + (autoLogon ? "TRUE" : "FALSE"));
     return S_OK;
 }
 
@@ -303,12 +419,26 @@ IFACEMETHODIMP SesameCredential::GetSerialization(
 
     if (_username.empty() || _password.empty())
     {
+        AppendDiagLog("GetSerialization skipped: empty username or already consumed password");
         return S_OK;
+    }
+
+    // Disarm auto-logon flag NOW (inside GetSerialization, NEVER in GetCredentialCount) to prevent retry loops.
+    if (_shared)
+    {
+        _shared->autoLogonPending.store(false);
     }
 
     ULONG authPkg = 0;
     HRESULT hr = LookupNegotiatePackage(&authPkg);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr))
+    {
+        ClearSensitiveMemory();
+        char buf[128]{};
+        std::snprintf(buf, sizeof(buf), "LookupNegotiatePackage failed hr=0x%08lX", static_cast<unsigned long>(hr));
+        AppendDiagLog(buf);
+        return hr;
+    }
 
     BYTE* serialized = nullptr;
     DWORD cbSerialized = 0;
@@ -317,22 +447,58 @@ IFACEMETHODIMP SesameCredential::GetSerialization(
     // Wipe password from credential memory immediately after serialization
     ClearSensitiveMemory();
 
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr))
+    {
+        char buf[128]{};
+        std::snprintf(buf, sizeof(buf), "PackInteractiveUnlockLogon failed hr=0x%08lX", static_cast<unsigned long>(hr));
+        AppendDiagLog(buf);
+        return hr;
+    }
 
     pcpcs->ulAuthenticationPackage = authPkg;
     pcpcs->clsidCredentialProvider = CLSID_SesameCredProvider;
     pcpcs->rgbSerialization = serialized;
     pcpcs->cbSerialization = cbSerialized;
     *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
+
+    std::string domUtf8 = JsonEscape(WideToUtf8(_domain));
+    std::string userUtf8 = JsonEscape(WideToUtf8(_username));
+    char msg[512]{};
+    std::snprintf(
+        msg,
+        sizeof(msg),
+        "{\"evt\":\"SERIALIZED\",\"cpus\":%d,\"domain\":\"%s\",\"user\":\"%s\",\"hasSid\":%s}",
+        static_cast<int>(_cpus),
+        domUtf8.c_str(),
+        userUtf8.c_str(),
+        _userSid.empty() ? "false" : "true");
+    AppendDiagLog(std::string("GetSerialization OK: ") + msg);
+    if (_shared) _shared->SendStatusLine(msg);
     return S_OK;
 }
 
 IFACEMETHODIMP SesameCredential::ReportResult(
     NTSTATUS ntsStatus,
-    NTSTATUS,
+    NTSTATUS ntsSubstatus,
     PWSTR* ppwszOptionalStatusText,
     CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon)
 {
+    char msg[256]{};
+    std::snprintf(
+        msg,
+        sizeof(msg),
+        "{\"evt\":\"RESULT\",\"ntStatus\":\"0x%08lX\",\"subStatus\":\"0x%08lX\"}",
+        static_cast<unsigned long>(ntsStatus),
+        static_cast<unsigned long>(ntsSubstatus));
+    AppendDiagLog(std::string("ReportResult: ") + msg);
+
+    if (_shared)
+    {
+        _shared->SendStatusLine(msg);
+        _shared->hasPendingUnlock.store(false);
+        _shared->autoLogonPending.store(false);
+    }
+
     if (ppwszOptionalStatusText)
     {
         if (ntsStatus < 0)
@@ -363,22 +529,18 @@ IFACEMETHODIMP SesameCredential::GetUserSid(PWSTR* ppszSid)
 // ============================================================================
 
 SesameCredProvider::SesameCredProvider()
+    : _shared(std::make_shared<CredProviderSharedState>())
 {
     DllAddRef();
 }
 
 SesameCredProvider::~SesameCredProvider()
 {
-    StopPipeListener();
+    UnAdvise();
     if (_pCredential)
     {
         _pCredential->Release();
         _pCredential = nullptr;
-    }
-    if (_pEvents)
-    {
-        _pEvents->Release();
-        _pEvents = nullptr;
     }
     DllRelease();
 }
@@ -406,10 +568,15 @@ IFACEMETHODIMP SesameCredProvider::QueryInterface(REFIID riid, void** ppv)
     return QISearch(this, qit, riid, ppv);
 }
 
-IFACEMETHODIMP SesameCredProvider::SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, DWORD)
+IFACEMETHODIMP SesameCredProvider::SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, DWORD dwFlags)
 {
-    // Strictly activate only on Unlock Workstation (never cold boot/BitLocker/UAC)
-    if (cpus != CPUS_UNLOCK_WORKSTATION)
+    char buf[128]{};
+    std::snprintf(buf, sizeof(buf), "SetUsageScenario cpus=%d flags=0x%lX", static_cast<int>(cpus), static_cast<unsigned long>(dwFlags));
+    AppendDiagLog(buf);
+
+    // Windows 10/11 unifies many lock-screen flows under CPUS_LOGON as well as CPUS_UNLOCK_WORKSTATION.
+    // Cold boot stays safe because SesameService never sends UNLOCK unless an auto-locked session is active.
+    if (cpus != CPUS_UNLOCK_WORKSTATION && cpus != CPUS_LOGON)
     {
         return E_NOTIMPL;
     }
@@ -426,11 +593,38 @@ IFACEMETHODIMP SesameCredProvider::Advise(ICredentialProviderEvents* pcpe, UINT_
 {
     {
         std::lock_guard<std::mutex> lock(_mutex);
-        if (_pEvents) _pEvents->Release();
+        if (_gitCookie != 0)
+        {
+            IGlobalInterfaceTable* git = nullptr;
+            if (SUCCEEDED(CoCreateInstance(CLSID_StdGlobalInterfaceTable, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&git))) && git)
+            {
+                git->RevokeInterfaceFromGlobal(_gitCookie);
+                git->Release();
+            }
+            _gitCookie = 0;
+        }
+        if (_pEvents)
+        {
+            _pEvents->Release();
+            _pEvents = nullptr;
+        }
         _pEvents = pcpe;
-        if (_pEvents) _pEvents->AddRef();
+        if (_pEvents)
+        {
+            _pEvents->AddRef();
+            IGlobalInterfaceTable* git = nullptr;
+            if (SUCCEEDED(CoCreateInstance(CLSID_StdGlobalInterfaceTable, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&git))) && git)
+            {
+                if (FAILED(git->RegisterInterfaceInGlobal(_pEvents, IID_ICredentialProviderEvents, &_gitCookie)))
+                {
+                    _gitCookie = 0;
+                }
+                git->Release();
+            }
+        }
         _upAdviseContext = upAdviseContext;
     }
+    AppendDiagLog(std::string("Advise called gitCookie=") + std::to_string(_gitCookie));
     StartPipeListener();
     return S_OK;
 }
@@ -439,6 +633,16 @@ IFACEMETHODIMP SesameCredProvider::UnAdvise()
 {
     StopPipeListener();
     std::lock_guard<std::mutex> lock(_mutex);
+    if (_gitCookie != 0)
+    {
+        IGlobalInterfaceTable* git = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_StdGlobalInterfaceTable, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&git))) && git)
+        {
+            git->RevokeInterfaceFromGlobal(_gitCookie);
+            git->Release();
+        }
+        _gitCookie = 0;
+    }
     if (_pEvents)
     {
         _pEvents->Release();
@@ -487,29 +691,79 @@ IFACEMETHODIMP SesameCredProvider::SetUserArray(ICredentialProviderUserArray* us
             }
         }
     }
-    std::lock_guard<std::mutex> lock(_mutex);
-    _users = std::move(collected);
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _users = std::move(collected);
+    }
+    AppendDiagLog("SetUserArray count=" + std::to_string(count));
     return S_OK;
 }
 
-std::wstring SesameCredProvider::ResolveUserSidLocked(const std::wstring& domain, const std::wstring& username) const
+SesameCredProvider::ResolvedAccount SesameCredProvider::ResolveAccountLocked(
+    const std::wstring& domain,
+    const std::wstring& username) const
 {
-    if (_users.empty()) return L"";
-    std::wstring qualified = domain.empty() ? username : (domain + L"\\" + username);
-    for (const auto& u : _users)
+    ResolvedAccount out{};
+    out.domain = domain;
+    out.username = username;
+
+    const UserSidEntry* matched = nullptr;
+    if (!_users.empty())
     {
-        if (!u.userName.empty() && _wcsicmp(u.userName.c_str(), username.c_str()) == 0)
-            return u.sid;
-        if (!u.qualifiedName.empty() && _wcsicmp(u.qualifiedName.c_str(), qualified.c_str()) == 0)
-            return u.sid;
-        if (!u.qualifiedName.empty())
+        std::wstring qualified = domain.empty() ? username : (domain + L"\\" + username);
+        for (const auto& u : _users)
         {
-            size_t slash = u.qualifiedName.rfind(L'\\');
-            if (slash != std::wstring::npos && _wcsicmp(u.qualifiedName.c_str() + slash + 1, username.c_str()) == 0)
-                return u.sid;
+            if (!u.userName.empty() && _wcsicmp(u.userName.c_str(), username.c_str()) == 0)
+            {
+                matched = &u;
+                break;
+            }
+            if (!u.qualifiedName.empty() && _wcsicmp(u.qualifiedName.c_str(), qualified.c_str()) == 0)
+            {
+                matched = &u;
+                break;
+            }
+            if (!u.qualifiedName.empty())
+            {
+                size_t slash = u.qualifiedName.rfind(L'\\');
+                if (slash != std::wstring::npos && _wcsicmp(u.qualifiedName.c_str() + slash + 1, username.c_str()) == 0)
+                {
+                    matched = &u;
+                    break;
+                }
+            }
+        }
+        if (!matched)
+        {
+            matched = &_users.front();
         }
     }
-    return _users.front().sid;
+
+    if (matched)
+    {
+        out.sid = matched->sid;
+        if ((out.domain.empty() || out.domain == L".") && !matched->qualifiedName.empty())
+        {
+            size_t slash = matched->qualifiedName.find(L'\\');
+            if (slash != std::wstring::npos)
+            {
+                out.domain = matched->qualifiedName.substr(0, slash);
+                std::wstring qualUser = matched->qualifiedName.substr(slash + 1);
+                if (!qualUser.empty() && _wcsicmp(qualUser.c_str(), out.username.c_str()) == 0)
+                {
+                    out.username = qualUser;
+                }
+            }
+        }
+    }
+
+    // Never leave domain empty for local Windows accounts; LSA Negotiate expects machine NetBIOS name.
+    if (out.domain.empty() || out.domain == L".")
+    {
+        out.domain = GetLocalComputerNameW();
+    }
+
+    return out;
 }
 
 IFACEMETHODIMP SesameCredProvider::GetFieldDescriptorCount(DWORD* pdwCount)
@@ -552,20 +806,27 @@ IFACEMETHODIMP SesameCredProvider::GetCredentialCount(DWORD* pdwCount, DWORD* pd
     if (!pdwCount || !pdwDefault || !pbAutoLogonWithDefault) return E_INVALIDARG;
 
     std::lock_guard<std::mutex> lock(_mutex);
-    if (_pCredential && _autoLogonPending)
+    bool pending = _pCredential != nullptr && _shared->hasPendingUnlock.load();
+    bool autoLogon = pending && _shared->autoLogonPending.load();
+
+    if (pending)
     {
+        // Keep tile visible & autoLogon armed across repeated Windows 10/11 GetCredentialCount calls
+        // until GetSerialization() actually consumes the credential.
         *pdwCount = 1;
         *pdwDefault = 0;
-        *pbAutoLogonWithDefault = TRUE;
-        _autoLogonPending = false;
+        *pbAutoLogonWithDefault = autoLogon ? TRUE : FALSE;
     }
     else
     {
-        // Keep lock screen clean and unobtrusive until SesameService verifies proximity
         *pdwCount = 0;
         *pdwDefault = CREDENTIAL_PROVIDER_NO_DEFAULT;
         *pbAutoLogonWithDefault = FALSE;
     }
+
+    char buf[128]{};
+    std::snprintf(buf, sizeof(buf), "GetCredentialCount count=%lu auto=%d", *pdwCount, *pbAutoLogonWithDefault ? 1 : 0);
+    AppendDiagLog(buf);
     return S_OK;
 }
 
@@ -589,12 +850,18 @@ void SesameCredProvider::StopPipeListener()
     _stopPipe = true;
     if (_pipeThread.joinable())
     {
-        _pipeThread.join();
+        if (_pipeThread.get_id() == std::this_thread::get_id())
+            _pipeThread.detach();
+        else
+            _pipeThread.join();
     }
 }
 
 void SesameCredProvider::PipeListenerLoop()
 {
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    DWORD lastConnectErr = 0;
+
     while (!_stopPipe)
     {
         HANDLE hPipe = CreateFileW(
@@ -608,9 +875,40 @@ void SesameCredProvider::PipeListenerLoop()
 
         if (hPipe == INVALID_HANDLE_VALUE)
         {
-            Sleep(400);
+            DWORD err = GetLastError();
+            if (err != lastConnectErr)
+            {
+                AppendDiagLog("Pipe CreateFileW failed err=" + std::to_string(err));
+                lastConnectErr = err;
+            }
+            if (err == ERROR_PIPE_BUSY)
+            {
+                WaitNamedPipeW(kSesameCredPipeName, 400);
+            }
+            else
+            {
+                Sleep(300);
+            }
             continue;
         }
+
+        lastConnectErr = 0;
+        _shared->SetActivePipe(hPipe);
+
+        size_t userCount = 0;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            userCount = _users.size();
+        }
+        char readyJson[160]{};
+        std::snprintf(
+            readyJson,
+            sizeof(readyJson),
+            "{\"evt\":\"READY\",\"cpus\":%d,\"users\":%zu}",
+            static_cast<int>(_cpus),
+            userCount);
+        AppendDiagLog(std::string("Pipe connected: ") + readyJson);
+        _shared->SendStatusLine(readyJson);
 
         std::string lineBuffer;
         char chunk[512];
@@ -623,7 +921,7 @@ void SesameCredProvider::PipeListenerLoop()
             }
             if (available == 0)
             {
-                Sleep(80);
+                Sleep(60);
                 continue;
             }
 
@@ -646,7 +944,13 @@ void SesameCredProvider::PipeListenerLoop()
         }
 
         SecureZeroMemory(lineBuffer.data(), lineBuffer.size());
+        _shared->ClearActivePipe(hPipe);
         CloseHandle(hPipe);
+    }
+
+    if (SUCCEEDED(hrCo))
+    {
+        CoUninitialize();
     }
 }
 
@@ -664,11 +968,13 @@ void SesameCredProvider::OnUnlockPayloadReceived(const std::string& jsonLine)
     std::wstring password = ExtractJsonWideField(wideJson, L"password");
     SecureZeroMemory(wideJson.data(), wideJson.size() * sizeof(wchar_t));
 
-    if (username.empty() || password.empty()) return;
+    if (username.empty() || password.empty())
+    {
+        AppendDiagLog("OnUnlockPayloadReceived ignored: empty username or password");
+        return;
+    }
 
-    ICredentialProviderEvents* eventsToNotify = nullptr;
-    UINT_PTR adviseCtx = 0;
-
+    ResolvedAccount resolved{};
     {
         std::lock_guard<std::mutex> lock(_mutex);
         if (_pCredential)
@@ -682,24 +988,71 @@ void SesameCredProvider::OnUnlockPayloadReceived(const std::string& jsonLine)
             SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
             return;
         }
-        std::wstring sid = ResolveUserSidLocked(domain, username);
-        cred->Initialize(_cpus, sid, domain, username, password);
+        resolved = ResolveAccountLocked(domain, username);
+        cred->Initialize(_cpus, _shared, resolved.sid, resolved.domain, resolved.username, password);
         _pCredential = cred;
-        _autoLogonPending = true;
-
-        if (_pEvents)
-        {
-            eventsToNotify = _pEvents;
-            eventsToNotify->AddRef();
-            adviseCtx = _upAdviseContext;
-        }
+        _shared->hasPendingUnlock.store(true);
+        _shared->autoLogonPending.store(true);
     }
 
     SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
 
-    if (eventsToNotify)
+    std::string domUtf8 = JsonEscape(WideToUtf8(resolved.domain));
+    std::string userUtf8 = JsonEscape(WideToUtf8(resolved.username));
+    char armedJson[384]{};
+    std::snprintf(
+        armedJson,
+        sizeof(armedJson),
+        "{\"evt\":\"ARMED\",\"cpus\":%d,\"domain\":\"%s\",\"user\":\"%s\",\"hasSid\":%s}",
+        static_cast<int>(_cpus),
+        domUtf8.c_str(),
+        userUtf8.c_str(),
+        resolved.sid.empty() ? "false" : "true");
+    AppendDiagLog(std::string("OnUnlockPayloadReceived: ") + armedJson);
+    _shared->SendStatusLine(armedJson);
+
+    NotifyCredentialsChanged();
+}
+
+void SesameCredProvider::NotifyCredentialsChanged()
+{
+    DWORD cookie = 0;
+    UINT_PTR adviseCtx = 0;
+    ICredentialProviderEvents* fallbackEvents = nullptr;
+
     {
-        eventsToNotify->CredentialsChanged(adviseCtx);
-        eventsToNotify->Release();
+        std::lock_guard<std::mutex> lock(_mutex);
+        cookie = _gitCookie;
+        adviseCtx = _upAdviseContext;
+        if (cookie == 0 && _pEvents)
+        {
+            fallbackEvents = _pEvents;
+            fallbackEvents->AddRef();
+        }
     }
+
+    HRESULT hr = E_FAIL;
+    if (cookie != 0)
+    {
+        IGlobalInterfaceTable* git = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_StdGlobalInterfaceTable, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&git))) && git)
+        {
+            ICredentialProviderEvents* marshaledEvents = nullptr;
+            if (SUCCEEDED(git->GetInterfaceFromGlobal(cookie, IID_PPV_ARGS(&marshaledEvents))) && marshaledEvents)
+            {
+                hr = marshaledEvents->CredentialsChanged(adviseCtx);
+                marshaledEvents->Release();
+            }
+            git->Release();
+        }
+    }
+    else if (fallbackEvents)
+    {
+        hr = fallbackEvents->CredentialsChanged(adviseCtx);
+        fallbackEvents->Release();
+    }
+
+    char buf[128]{};
+    std::snprintf(buf, sizeof(buf), "CredentialsChanged hr=0x%08lX", static_cast<unsigned long>(hr));
+    AppendDiagLog(buf);
 }

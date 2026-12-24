@@ -16,8 +16,14 @@ public sealed class WindowsLaptopPowerAndSessionMonitor : IDisposable
     private bool _hasActiveStandbyAssertion;
     private Timer? _standbyReleaseTimer;
     private bool _isLidClosed;
+    private volatile int _scmSessionLockedHint = -1; // -1 unknown, 0 unlocked, 1 locked
 
     public bool IsLidClosed => _isLidClosed;
+
+    public void SetScmSessionLockedHint(bool locked)
+    {
+        _scmSessionLockedHint = locked ? 1 : 0;
+    }
 
     public void UpdateLidClosedState(bool closed)
     {
@@ -99,14 +105,25 @@ public sealed class WindowsLaptopPowerAndSessionMonitor : IDisposable
 
     /// <summary>
     /// Detects if the active console session is locked. Works cleanly in both interactive User Session
-    /// and Session 0 Windows Service via WTSQuerySessionInformation(WTSSessionInfoEx).
+    /// and Session 0 Windows Service via WTSQuerySessionInformation(WTSSessionInfoEx) + SCM fallback.
     /// </summary>
-    public bool IsActiveSessionLocked()
+    public bool IsActiveSessionLocked(bool runningInSystemService = false)
     {
         if (TryQueryActiveConsoleSessionInfo(out var wtsInfo))
         {
-            // WTS_SESSIONSTATE_LOCK == 0 on Windows 8/10/11! (1 == UNLOCK)
-            return wtsInfo.SessionFlags == 0;
+            // WTS_SESSIONSTATE_LOCK == 0, WTS_SESSIONSTATE_UNLOCK == 1, WTS_SESSIONSTATE_UNKNOWN == -1
+            if (wtsInfo.SessionFlags == 0) return true;
+            if (wtsInfo.SessionFlags == 1) return false;
+            int hint = _scmSessionLockedHint;
+            if (hint >= 0) return hint == 1;
+            return false;
+        }
+
+        if (runningInSystemService)
+        {
+            int hint = _scmSessionLockedHint;
+            if (hint >= 0) return hint == 1;
+            return false;
         }
 
         // Fallback for interactive user session
@@ -339,7 +356,7 @@ public sealed class WindowsLaptopPowerAndSessionMonitor : IDisposable
     }
 
     /// <summary>Wakes sleeping laptop display cleanly from either User Session or Session-0 Service.</summary>
-    public void WakeDisplay()
+    public void WakeDisplay(bool runningInSystemService = false)
     {
         var ctx = new REASON_CONTEXT
         {
@@ -354,7 +371,7 @@ public sealed class WindowsLaptopPowerAndSessionMonitor : IDisposable
             {
                 _ = Task.Run(async () =>
                 {
-                    await Task.Delay(1800);
+                    await Task.Delay(3200);
                     PowerClearRequest(wakeHandle, POWER_REQUEST_TYPE.PowerRequestDisplayRequired);
                     CloseHandle(wakeHandle);
                 });
@@ -366,15 +383,19 @@ public sealed class WindowsLaptopPowerAndSessionMonitor : IDisposable
         }
 
         SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-        SendMessageTimeout(HWND_BROADCAST, WM_SYSCOMMAND, (IntPtr)SC_MONITORPOWER, (IntPtr)(-1),
-            SMTO_ABORTIFHUNG, 1000, out _);
 
-        var input = new INPUT
+        if (!runningInSystemService)
         {
-            type = 0, // INPUT_MOUSE
-            mi = new MOUSEINPUT { dx = 0, dy = 0, dwFlags = 0x0001 } // MOUSEEVENTF_MOVE
-        };
-        SendInput(1, [input], Marshal.SizeOf<INPUT>());
+            SendMessageTimeout(HWND_BROADCAST, WM_SYSCOMMAND, (IntPtr)SC_MONITORPOWER, (IntPtr)(-1),
+                SMTO_ABORTIFHUNG, 1000, out _);
+
+            var input = new INPUT
+            {
+                type = 0, // INPUT_MOUSE
+                mi = new MOUSEINPUT { dx = 1, dy = 0, dwFlags = 0x0001 } // MOUSEEVENTF_MOVE
+            };
+            SendInput(1, [input], Marshal.SizeOf<INPUT>());
+        }
     }
 
     public void Dispose()
