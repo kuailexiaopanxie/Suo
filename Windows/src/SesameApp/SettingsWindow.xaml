@@ -128,7 +128,7 @@
                                 <Expander Header="高级加密详情（32 字节本地安全密钥 · 防重放）" Margin="12,6" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}">
                                     <StackPanel Margin="4,8,4,4">
                                         <TextBlock Text="密钥规格：32 字节（256-bit）随机共享密钥，经 Windows DPAPI 加密仅存本机" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,2" />
-                                        <TextBlock Text="身份验证：HMAC-SHA256 双向挑战-响应，单次随机数防重放，彻底解耦云账号" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,2" />
+                                        <TextBlock Text="身份验证：HMAC-SHA256 双向挑战-响应，单次随机数防重放" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,2" />
                                         <TextBlock x:Name="DeviceIdMonoText" Text="设备标识：--" FontSize="11.5" FontFamily="Consolas" Foreground="{DynamicResource TextMutedBrush}" Margin="0,2" />
                                     </StackPanel>
                                 </Expander>

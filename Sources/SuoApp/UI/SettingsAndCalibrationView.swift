@@ -269,7 +269,7 @@ struct SettingsAndCalibrationView: View {
                     if !coordinator.config.hasCompanionSecret {
                         NativeHairline()
                         HStack {
-                            Text("点击上方「生成配对二维码」，打开 iPhone「芝麻」扫码即可完成安全连接，无需登录 iCloud。")
+                            Text("点击上方「生成配对二维码」，打开手机「芝麻」扫码即可完成安全连接。")
                                 .font(.system(size: 12))
                                 .foregroundStyle(SesameTheme.textSecondary)
                             Spacer()
@@ -320,7 +320,7 @@ struct SettingsAndCalibrationView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             advancedMetaLine("密钥规格", "32 字节（256-bit）随机共享密钥，仅存双端本机安全存储")
                             advancedMetaLine("身份验证算法", "HMAC-SHA256 双向挑战-响应，单次随机数防重放")
-                            advancedMetaLine("密钥交换方式", "3 分钟一次性光学二维码交换，彻底解耦 iCloud")
+                            advancedMetaLine("密钥交换方式", "3 分钟一次性光学二维码交换")
                             advancedMetaLine("本机设备标识", coordinator.config.macDeviceID.uuidString)
                         }
                         .padding(.horizontal, 16)
@@ -470,7 +470,7 @@ struct SettingsAndCalibrationView: View {
                         }
                     }
 
-                    Text("打开 iPhone「芝麻」App 扫描左侧二维码，即可与这台 Mac 建立安全连接；配对完成后二维码自动失效，无需登录 iCloud。")
+                    Text("打开手机「芝麻」App 扫描左侧二维码，即可与这台 Mac 建立安全连接；配对完成后二维码自动失效。")
                         .font(.system(size: 12))
                         .foregroundStyle(SesameTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
