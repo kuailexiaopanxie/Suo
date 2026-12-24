@@ -8,7 +8,7 @@ public enum AppUpdatePhase: Equatable {
     case checking
     case upToDate(Date)
     case available(AppUpdateManifest)
-    case downloading(version: String, progress: Double)
+    case downloading(version: String, progress: Double, bytesPerSecond: Double)
     case installing(version: String)
     case failed(String)
 }
@@ -172,7 +172,7 @@ public final class AppUpdateManager: ObservableObject {
 
         activeTask?.cancel()
         let targetVersion = manifest.version
-        phase = .downloading(version: targetVersion, progress: 0)
+        phase = .downloading(version: targetVersion, progress: 0, bytesPerSecond: 0)
 
         activeTask = Task { [weak self] in
             guard let self else { return }
@@ -182,9 +182,9 @@ public final class AppUpdateManager: ObservableObject {
                 try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
                 let zipURL = workDir.appendingPathComponent("OpenSesame-macOS-arm64.zip")
 
-                try await Self.downloadFileFast(from: downloadURL, to: zipURL) { [weak self] progress in
+                try await Self.downloadFileFast(from: downloadURL, to: zipURL) { [weak self] progress, bps in
                     Task { @MainActor in
-                        self?.phase = .downloading(version: targetVersion, progress: progress)
+                        self?.phase = .downloading(version: targetVersion, progress: progress, bytesPerSecond: bps)
                     }
                 }
 
@@ -320,19 +320,33 @@ public final class AppUpdateManager: ObservableObject {
         return try JSONDecoder().decode(AppUpdateManifest.self, from: data)
     }
 
+    public nonisolated static func formatSpeed(_ bytesPerSecond: Double) -> String {
+        if bytesPerSecond >= 1_048_576 {
+            return String(format: "%.1f MB/s", bytesPerSecond / 1_048_576.0)
+        } else if bytesPerSecond >= 1024 {
+            return String(format: "%.0f KB/s", bytesPerSecond / 1024.0)
+        } else if bytesPerSecond > 0 {
+            return String(format: "%.0f B/s", bytesPerSecond)
+        }
+        return ""
+    }
+
     private nonisolated static func downloadFileFast(
         from url: URL,
         to destination: URL,
-        onProgress: @escaping @Sendable (Double) -> Void
+        onProgress: @escaping @Sendable (Double, Double) -> Void
     ) async throws {
         final class Delegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
             let destination: URL
-            let onProgress: @Sendable (Double) -> Void
+            let onProgress: @Sendable (Double, Double) -> Void
             var continuation: CheckedContinuation<Void, Error>?
-            var lastReported: Double = -1
+            var lastReportedPct: Double = -1
+            var lastReportTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+            var lastBytes: Int64 = 0
+            var smoothedBps: Double = 0
             var finished = false
 
-            init(destination: URL, onProgress: @escaping @Sendable (Double) -> Void) {
+            init(destination: URL, onProgress: @escaping @Sendable (Double, Double) -> Void) {
                 self.destination = destination
                 self.onProgress = onProgress
             }
@@ -352,10 +366,18 @@ public final class AppUpdateManager: ObservableObject {
                 totalBytesExpectedToWrite: Int64
             ) {
                 guard totalBytesExpectedToWrite > 0 else { return }
+                let now = CFAbsoluteTimeGetCurrent()
+                let dt = now - lastReportTime
                 let pct = min(0.99, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
-                if pct - lastReported >= 0.03 {
-                    lastReported = pct
-                    onProgress(pct)
+                if pct - lastReportedPct >= 0.02 || dt >= 0.25 {
+                    if dt > 0.05 {
+                        let instBps = Double(totalBytesWritten - lastBytes) / dt
+                        smoothedBps = smoothedBps > 0 ? (smoothedBps * 0.65 + instBps * 0.35) : instBps
+                        lastReportTime = now
+                        lastBytes = totalBytesWritten
+                    }
+                    lastReportedPct = pct
+                    onProgress(pct, smoothedBps)
                 }
             }
 
@@ -371,7 +393,7 @@ public final class AppUpdateManager: ObservableObject {
                 do {
                     try? FileManager.default.removeItem(at: destination)
                     try FileManager.default.moveItem(at: location, to: destination)
-                    onProgress(1.0)
+                    onProgress(1.0, smoothedBps)
                     finish(.success(()))
                 } catch {
                     finish(.failure(error))

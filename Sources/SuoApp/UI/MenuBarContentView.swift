@@ -53,9 +53,14 @@ struct MenuBarContentView: View {
 
             Spacer(minLength: 4)
 
-            Toggle("", isOn: $coordinator.config.isMonitoringEnabled)
-                .toggleStyle(NativeSlidingSwitchStyle())
-                .labelsHidden()
+            HStack(spacing: 8) {
+                HeaderUpdatePillView(updater: coordinator.updater)
+
+                Toggle("", isOn: $coordinator.config.isMonitoringEnabled)
+                    .toggleStyle(NativeSlidingSwitchStyle())
+                    .labelsHidden()
+            }
+            .layoutPriority(1)
         }
         .padding(.horizontal, 2)
     }
@@ -162,11 +167,6 @@ struct MenuBarContentView: View {
             }
             .padding(.horizontal, 13)
             .padding(.vertical, 12)
-
-            // F. Conditional Single-Line Update Strip (Hidden when already up-to-date!)
-            MenuBarUpdateBannerView(updater: coordinator.updater) {
-                openSettingsWindow(tab: .security)
-            }
         }
     }
 
@@ -345,52 +345,82 @@ private struct MenuBarWindowAutoFitter: NSViewRepresentable {
     }
 }
 
-private struct MenuBarUpdateBannerView: View {
+private struct HeaderUpdatePillView: View {
     @ObservedObject var updater: AppUpdateManager
-    let openSecurityTab: () -> Void
+    @State private var isHovered = false
 
     var body: some View {
         switch updater.phase {
         case .available(let manifest):
-            NativeHairline()
-            HStack(spacing: 8) {
-                NativeStatusDot(color: SesameTheme.green, size: 6)
-                Text("发现新版本 v\(manifest.version)")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(SesameTheme.textPrimary)
-                    .lineLimit(1)
-                Spacer()
-                Button("立即更新") {
-                    updater.downloadAndInstallAvailableUpdate()
+            Button {
+                updater.downloadAndInstallAvailableUpdate()
+            } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text("更新")
+                        .font(.system(size: 11, weight: .medium))
                 }
-                .buttonStyle(NativeSoftButtonStyle(compact: true))
+                .foregroundStyle(SesameTheme.green)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule()
+                        .fill(SesameTheme.green.opacity(isHovered ? 0.17 : 0.10))
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(SesameTheme.green.opacity(isHovered ? 0.42 : 0.26), lineWidth: 0.8)
+                )
             }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 8.5)
-        case .downloading(let version, let progress):
-            NativeHairline()
-            HStack(spacing: 8) {
-                Text("正在下载 v\(version) (\(Int(progress * 100))%)")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(SesameTheme.textSecondary)
-                Spacer()
-                ProgressView(value: progress)
-                    .progressViewStyle(.linear)
-                    .frame(width: 90)
+            .buttonStyle(.plain)
+            .help("发现新版本 v\(manifest.version)，点击立即更新")
+            .onHover { isHovered = $0 }
+
+        case .downloading(_, let progress, let bps):
+            let pct = Int(progress * 100)
+            let speedStr = AppUpdateManager.formatSpeed(bps)
+            let label = speedStr.isEmpty ? "下载 \(pct)%" : "\(pct)% · \(speedStr)"
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(label)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .monospacedDigit()
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 8.5)
-        case .installing(let version):
-            NativeHairline()
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.mini)
-                Text("正在校验并安装 v\(version)...")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(SesameTheme.textSecondary)
-                Spacer()
+            .foregroundStyle(SesameTheme.green)
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(SesameTheme.green.opacity(0.10))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(SesameTheme.green.opacity(0.26), lineWidth: 0.8)
+            )
+
+        case .installing:
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text("安装中...")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 8.5)
+            .foregroundStyle(SesameTheme.green)
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(SesameTheme.green.opacity(0.10))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(SesameTheme.green.opacity(0.26), lineWidth: 0.8)
+            )
+
         default:
             EmptyView()
         }

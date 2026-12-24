@@ -1434,7 +1434,7 @@ private struct UpdateSettingsRowView: View {
                 }
             }
 
-            if case .downloading(_, let progress) = updater.phase {
+            if case .downloading(_, let progress, _) = updater.phase {
                 ProgressView(value: progress)
                     .progressViewStyle(.linear)
                     .tint(SesameTheme.green)
@@ -1485,8 +1485,10 @@ private struct UpdateSettingsRowView: View {
         case .available(let manifest):
             let note = (manifest.notes?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""
             return "发现新版本 v\(manifest.version)\(note)"
-        case .downloading(let version, let progress):
-            return "正在下载 v\(version)（\(Int(progress * 100))%）..."
+        case .downloading(let version, let progress, let bps):
+            let speed = AppUpdateManager.formatSpeed(bps)
+            let speedPart = speed.isEmpty ? "" : " · \(speed)"
+            return "正在下载 v\(version)（\(Int(progress * 100))%\(speedPart)）..."
         case .installing(let version):
             return "正在校验 SHA-256 并准备替换 v\(version)..."
         case .failed(let message):

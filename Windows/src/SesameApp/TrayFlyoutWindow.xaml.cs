@@ -239,26 +239,27 @@ public partial class TrayFlyoutWindow : Window
         switch (st.Kind)
         {
             case UpdatePhaseKind.Available when st.Manifest is not null:
-                FlyoutUpdateStrip.Visibility = Visibility.Visible;
-                FlyoutUpdateText.Text = $"发现新版本 v{st.Manifest.Version}";
-                FlyoutUpdateBtn.Visibility = Visibility.Visible;
-                FlyoutUpdateBar.Visibility = Visibility.Collapsed;
+                HeaderUpdatePillBtn.Visibility = Visibility.Visible;
+                HeaderUpdatePillBtn.IsEnabled = true;
+                HeaderUpdatePillBtn.Content = "↑ 更新";
+                HeaderUpdatePillBtn.ToolTip = $"发现新版本 v{st.Manifest.Version}，点击立即更新";
                 break;
             case UpdatePhaseKind.Downloading when st.Manifest is not null:
-                FlyoutUpdateStrip.Visibility = Visibility.Visible;
-                FlyoutUpdateText.Text = $"下载 v{st.Manifest.Version} ({(int)(st.Progress * 100)}%)";
-                FlyoutUpdateBtn.Visibility = Visibility.Collapsed;
-                FlyoutUpdateBar.Visibility = Visibility.Visible;
-                FlyoutUpdateBar.Value = st.Progress;
+                HeaderUpdatePillBtn.Visibility = Visibility.Visible;
+                HeaderUpdatePillBtn.IsEnabled = false;
+                string speed = AppUpdateManager.FormatSpeed(st.BytesPerSecond);
+                int pct = (int)(st.Progress * 100);
+                HeaderUpdatePillBtn.Content = string.IsNullOrEmpty(speed)
+                    ? $"↑ 下载 {pct}%"
+                    : $"↑ {pct}% · {speed}";
                 break;
             case UpdatePhaseKind.Installing when st.Manifest is not null:
-                FlyoutUpdateStrip.Visibility = Visibility.Visible;
-                FlyoutUpdateText.Text = $"正在校验安装 v{st.Manifest.Version}...";
-                FlyoutUpdateBtn.Visibility = Visibility.Collapsed;
-                FlyoutUpdateBar.Visibility = Visibility.Collapsed;
+                HeaderUpdatePillBtn.Visibility = Visibility.Visible;
+                HeaderUpdatePillBtn.IsEnabled = false;
+                HeaderUpdatePillBtn.Content = "↑ 安装中...";
                 break;
             default:
-                FlyoutUpdateStrip.Visibility = Visibility.Collapsed;
+                HeaderUpdatePillBtn.Visibility = Visibility.Collapsed;
                 break;
         }
     }

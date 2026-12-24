@@ -49,8 +49,23 @@
                                Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
 
-                <CheckBox x:Name="MonitorToggle" Grid.Column="2" VerticalAlignment="Center"
-                          Style="{StaticResource SlidingSwitchStyle}" Click="MonitorToggle_Click" />
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="HeaderUpdatePillBtn" Visibility="Collapsed" Margin="0,0,8,0"
+                            Cursor="Hand" FontSize="11" FontWeight="Medium"
+                            Foreground="{DynamicResource GreenBrush}"
+                            Click="FlyoutUpdateBtn_Click">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border Background="#1828A759" BorderBrush="#4828A759" BorderThickness="0.9"
+                                        CornerRadius="11" Padding="8,3">
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                    <CheckBox x:Name="MonitorToggle" VerticalAlignment="Center"
+                              Style="{StaticResource SlidingSwitchStyle}" Click="MonitorToggle_Click" />
+                </StackPanel>
             </Grid>
 
             <!-- 2. Unified White Grouped Container -->
@@ -194,24 +209,6 @@
                         <Button Grid.Column="0" Content="扫码配对与设置" Style="{StaticResource SoftButtonStyle}" Click="OpenSettingsBtn_Click" />
                         <Button x:Name="SelfTestBtn" Grid.Column="2" Content="自检开关门" Style="{StaticResource OutlineButtonStyle}" Click="SelfTestBtn_Click" />
                     </Grid>
-
-                    <!-- F. Conditional Compact Update Strip (Hidden when up-to-date) -->
-                    <Border x:Name="FlyoutUpdateStrip" Visibility="Collapsed"
-                            BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0"
-                            Padding="13,8.5">
-                        <DockPanel>
-                            <Button x:Name="FlyoutUpdateBtn" DockPanel.Dock="Right" Content="立即更新"
-                                    Style="{StaticResource SoftButtonStyle}" Padding="10,4" FontSize="11.5"
-                                    Click="FlyoutUpdateBtn_Click" />
-                            <ProgressBar x:Name="FlyoutUpdateBar" DockPanel.Dock="Right" Width="82" Height="4"
-                                         Maximum="1.0" VerticalAlignment="Center" Visibility="Collapsed" />
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0">
-                                <Ellipse Width="6" Height="6" Fill="{DynamicResource GreenBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
-                                <TextBlock x:Name="FlyoutUpdateText" Text="发现新版本" FontSize="11.5" FontWeight="Medium"
-                                           Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
-                            </StackPanel>
-                        </DockPanel>
-                    </Border>
                 </StackPanel>
             </Border>
 

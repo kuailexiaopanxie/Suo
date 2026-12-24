@@ -26,6 +26,7 @@ public sealed record AppUpdateState(
     UpdatePhaseKind Kind,
     AppUpdateManifest? Manifest = null,
     double Progress = 0.0,
+    double BytesPerSecond = 0.0,
     string Message = "",
     DateTime? CheckedAtLocal = null);
 
@@ -186,17 +187,20 @@ public sealed class AppUpdateManager : IDisposable
             Directory.CreateDirectory(workDir);
             string zipPath = Path.Combine(workDir, "OpenSesame-Windows-x64.zip");
 
-            SetState(new AppUpdateState(UpdatePhaseKind.Downloading, manifest, 0.0, $"正在下载 v{manifest.Version}（0%）..."));
-            await DownloadWithProgressAsync(asset.Url, zipPath, pct =>
+            SetState(new AppUpdateState(UpdatePhaseKind.Downloading, manifest, 0.0, 0.0, $"正在下载 v{manifest.Version}（0%）..."));
+            await DownloadWithProgressAsync(asset.Url, zipPath, (pct, bps) =>
             {
+                string sp = FormatSpeed(bps);
+                string tail = string.IsNullOrEmpty(sp) ? "" : $" · {sp}";
                 SetState(new AppUpdateState(
                     UpdatePhaseKind.Downloading,
                     manifest,
                     pct,
-                    $"正在下载 v{manifest.Version}（{(int)(pct * 100)}%）..."));
+                    bps,
+                    $"正在下载 v{manifest.Version}（{(int)(pct * 100)}%{tail}）..."));
             });
 
-            SetState(new AppUpdateState(UpdatePhaseKind.Installing, manifest, 1.0, $"正在校验 SHA-256 并准备升级 v{manifest.Version}..."));
+            SetState(new AppUpdateState(UpdatePhaseKind.Installing, manifest, 1.0, 0.0, $"正在校验 SHA-256 并准备升级 v{manifest.Version}..."));
 
             string actualHash;
             await using (var fs = File.OpenRead(zipPath))
@@ -312,7 +316,15 @@ public sealed class AppUpdateManager : IDisposable
         }
     }
 
-    private async Task DownloadWithProgressAsync(string url, string destination, Action<double> onProgress)
+    public static string FormatSpeed(double bytesPerSecond)
+    {
+        if (bytesPerSecond >= 1_048_576.0) return $"{bytesPerSecond / 1_048_576.0:0.0} MB/s";
+        if (bytesPerSecond >= 1024.0) return $"{bytesPerSecond / 1024.0:0} KB/s";
+        if (bytesPerSecond > 0) return $"{bytesPerSecond:0} B/s";
+        return "";
+    }
+
+    private async Task DownloadWithProgressAsync(string url, string destination, Action<double, double> onProgress)
     {
         using var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
         resp.EnsureSuccessStatusCode();
@@ -323,7 +335,11 @@ public sealed class AppUpdateManager : IDisposable
 
         byte[] buffer = new byte[65_536];
         long received = 0;
+        long lastBytes = 0;
         double lastReported = -1.0;
+        double smoothedBps = 0.0;
+        var sw = Stopwatch.StartNew();
+        double lastSec = 0.0;
 
         while (true)
         {
@@ -333,15 +349,24 @@ public sealed class AppUpdateManager : IDisposable
             received += n;
             if (totalBytes > 0)
             {
+                double nowSec = sw.Elapsed.TotalSeconds;
+                double dt = nowSec - lastSec;
                 double pct = Math.Min(0.99, (double)received / totalBytes);
-                if (pct - lastReported >= 0.03)
+                if (pct - lastReported >= 0.02 || dt >= 0.25)
                 {
+                    if (dt > 0.05)
+                    {
+                        double inst = (received - lastBytes) / dt;
+                        smoothedBps = smoothedBps > 0 ? (smoothedBps * 0.65 + inst * 0.35) : inst;
+                        lastSec = nowSec;
+                        lastBytes = received;
+                    }
                     lastReported = pct;
-                    onProgress(pct);
+                    onProgress(pct, smoothedBps);
                 }
             }
         }
-        onProgress(1.0);
+        onProgress(1.0, smoothedBps);
     }
 
     private void SetState(AppUpdateState state)
