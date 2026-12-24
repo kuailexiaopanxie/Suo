@@ -1,0 +1,199 @@
+name: Build & Release OpenSesame (macOS & Windows)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run macOS SuoCore unit tests
+        run: ./scripts/run_tests.sh
+
+      - name: Build & sign Apple Silicon macOS app (arm64)
+        run: ./scripts/build_app.sh release
+
+      - name: Package OpenSesame-macOS-arm64 (.dmg & .zip)
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release_macos
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent dist/Suo.app dist/release_macos/OpenSesame-macOS-arm64.zip
+
+          DMG_STAGE="/tmp/opensesame_dmg_stage"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          /usr/bin/ditto dist/Suo.app "$DMG_STAGE/Suo.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create \
+            -volname "芝麻开门" \
+            -srcfolder "$DMG_STAGE" \
+            -ov -format UDZO \
+            dist/release_macos/OpenSesame-macOS-arm64.dmg
+          rm -rf "$DMG_STAGE"
+
+          (cd dist/release_macos && shasum -a 256 OpenSesame-macOS-arm64.dmg OpenSesame-macOS-arm64.zip > SHA256SUMS-macOS.txt)
+          cat dist/release_macos/SHA256SUMS-macOS.txt
+
+      - name: Upload OpenSesame-macOS-arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenSesame-macOS-arm64
+          path: |
+            dist/release_macos/OpenSesame-macOS-arm64.dmg
+            dist/release_macos/OpenSesame-macOS-arm64.zip
+            dist/release_macos/SHA256SUMS-macOS.txt
+          retention-days: 90
+
+  build-windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup MSBuild (Visual Studio C++ v143)
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Ensure Windows Brand AppIcon.ico
+        run: |
+          if (-not (Test-Path "Windows\src\SesameApp\Assets\AppIcon.ico")) {
+            & "Windows\scripts\generate_ico.ps1"
+          }
+
+      - name: Build solution & run SesameCore unit tests
+        run: |
+          dotnet build Windows\Sesame.sln -c Release
+          dotnet test Windows\Sesame.sln -c Release --no-build --verbosity normal
+
+      - name: Build native C++ ICredentialProviderV2 DLL (x64 Release)
+        run: |
+          msbuild Windows\src\SesameCredProvider\SesameCredProvider.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+
+      - name: Publish self-contained SesameApp.exe (Mode B + Tray UI)
+        run: |
+          dotnet publish Windows\src\SesameApp\SesameApp.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:IncludeAllContentForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=None `
+            -p:DebugSymbols=false `
+            -o Windows\dist\publish_app
+
+      - name: Publish self-contained SesameService.exe (Mode A Session-0 Service)
+        run: |
+          dotnet publish Windows\src\SesameService\SesameService.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:IncludeAllContentForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=None `
+            -p:DebugSymbols=false `
+            -o Windows\dist\publish_service
+
+      - name: Package OpenSesame-Windows-x64.zip
+        run: |
+          $stage = "Windows\dist\OpenSesame-Windows-x64"
+          New-Item -ItemType Directory -Path "$stage\ModeA_Components" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$stage\scripts" -Force | Out-Null
+
+          Copy-Item "Windows\dist\publish_app\SesameApp.exe" "$stage\SesameApp.exe" -Force
+          Copy-Item "Windows\dist\publish_service\SesameService.exe" "$stage\ModeA_Components\SesameService.exe" -Force
+          Copy-Item "Windows\src\SesameCredProvider\bin\x64\Release\SesameCredProvider.dll" "$stage\ModeA_Components\SesameCredProvider.dll" -Force
+          Copy-Item "Windows\scripts\Install-ModeA-Admin.bat" "$stage\Install-ModeA-Admin.bat" -Force
+          Copy-Item "Windows\scripts\Uninstall-ModeA-Admin.bat" "$stage\Uninstall-ModeA-Admin.bat" -Force
+          Copy-Item "Windows\scripts\install_mode_a.ps1" "$stage\scripts\install_mode_a.ps1" -Force
+          Copy-Item "Windows\scripts\uninstall_mode_a.ps1" "$stage\scripts\uninstall_mode_a.ps1" -Force
+          Copy-Item "Windows\README.md" "$stage\README.md" -Force
+
+          Compress-Archive -Path "$stage\*" -DestinationPath "Windows\dist\OpenSesame-Windows-x64.zip" -Force
+          $hash = (Get-FileHash -Path "Windows\dist\OpenSesame-Windows-x64.zip" -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "Windows\dist\SHA256SUMS-Windows.txt" -Value "$hash  OpenSesame-Windows-x64.zip"
+          Write-Host "Packaged OpenSesame-Windows-x64.zip (SHA-256: $hash)"
+
+      - name: Upload OpenSesame-Windows-x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenSesame-Windows-x64
+          path: |
+            Windows/dist/OpenSesame-Windows-x64.zip
+            Windows/dist/SHA256SUMS-Windows.txt
+          retention-days: 90
+
+  publish-release:
+    needs: [build-macos-arm64, build-windows-x64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: OpenSesame-macOS-arm64
+          path: release_assets
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: OpenSesame-Windows-x64
+          path: release_assets
+
+      - name: Combine SHA256SUMS.txt
+        run: |
+          cat release_assets/SHA256SUMS-macOS.txt release_assets/SHA256SUMS-Windows.txt > release_assets/SHA256SUMS.txt
+          cat release_assets/SHA256SUMS.txt
+
+      - name: Publish unified GitHub Release (macOS + Windows)
+        uses: softprops/action-gh-release@v2
+        with:
+          name: 芝麻开门 OpenSesame ${{ github.ref_name }}
+          body: |
+            ### 芝麻开门（OpenSesame）跨平台近场自动锁屏 / 解锁工具
+
+            纯双端加密（32 字节本地共享密钥 + HMAC-SHA256 防重放），彻底解耦云账号，支持一台 **iPhone「芝麻」** 同时守护 **MacBook 与 Windows 笔记本**。
+
+            ---
+
+            #### macOS 14+ 版（Apple Silicon M 系列芯片）
+            - 下载 **`OpenSesame-macOS-arm64.dmg`**（打开后将 `Suo.app` 拖入「应用程序」）或 **`OpenSesame-macOS-arm64.zip`**。
+            - **首次运行提示说明**：本开源版本采用本地 ad-hoc 签名（未做 Apple 商业公证），若首次打开提示「无法验证开发者」或「已损坏」，请在终端执行一次以下命令后再双击打开：
+              ```bash
+              xattr -cr /Applications/Suo.app
+              ```
+
+            #### Windows 10/11 笔记本版（x64 · 含模式 A & 模式 B）
+            - 下载 **`OpenSesame-Windows-x64.zip`** 并解压：
+              - **模式 B（免管理员开箱即用）**：直接双击 **`SesameApp.exe`**，离开自动锁屏并熄屏，靠近自动唤醒屏幕（可直接配合 Windows Hello / PIN）。
+              - **模式 A（全自动无感解锁）**：双击 **`Install-ModeA-Admin.bat`**（确认管理员授权）部署 Session 0 后台守护服务与原生 C++ `ICredentialProviderV2` 锁屏插件，在「安全防护与自检」保存本机 Windows 登录密码（仅经 DPAPI 加密存本机）即可走近全自动解锁；卸载运行 **`Uninstall-ModeA-Admin.bat`**。
+
+            #### 配套 iPhone「芝麻」App
+            使用 Xcode 打开本仓库 `iOSCompanion/SuoCompanion.xcodeproj`，选择你的 Personal Team 后 `⌘R` 安装到 iPhone，即可扫码同时绑定多台 Mac 与 Windows 电脑。
+          files: |
+            release_assets/OpenSesame-macOS-arm64.dmg
+            release_assets/OpenSesame-macOS-arm64.zip
+            release_assets/OpenSesame-Windows-x64.zip
+            release_assets/SHA256SUMS.txt
