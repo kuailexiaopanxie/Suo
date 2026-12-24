@@ -25,6 +25,12 @@ if [[ "$ARCH_MODE" == "universal" ]]; then
     X86_BIN="$(swift build --disable-sandbox -c "$CONFIG" --arch x86_64 --show-bin-path)/Suo"
     lipo -create "$ARM_BIN" "$X86_BIN" -output "$STAGE_APP/Contents/MacOS/Suo"
     lipo -info "$STAGE_APP/Contents/MacOS/Suo"
+elif [[ "$ARCH_MODE" == "arm64" ]]; then
+    echo "==> Building Suo ($CONFIG, arm64)..."
+    swift build --disable-sandbox -c "$CONFIG" --arch arm64 -Xswiftc -module-cache-path -Xswiftc /tmp/suo-swift-cache
+    ARM_BIN="$(swift build --disable-sandbox -c "$CONFIG" --arch arm64 --show-bin-path)/Suo"
+    cp "$ARM_BIN" "$STAGE_APP/Contents/MacOS/Suo"
+    lipo -info "$STAGE_APP/Contents/MacOS/Suo"
 else
     echo "==> Building Suo ($CONFIG, native)..."
     swift build --disable-sandbox -c "$CONFIG" -Xswiftc -module-cache-path -Xswiftc /tmp/suo-swift-cache
