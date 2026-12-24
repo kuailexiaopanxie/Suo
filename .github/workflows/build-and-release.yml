@@ -1,4 +1,4 @@
-name: Build & Release OpenSesame (macOS & Windows)
+name: Build & Release OpenSesame (macOS, Windows & Android)
 
 on:
   push:
@@ -171,8 +171,81 @@ jobs:
             Windows/dist/SHA256SUMS-Windows.txt
           retention-days: 90
 
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Resolve Android version name & code
+        run: |
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          else
+            VER="1.0.2"
+          fi
+          CORE="${VER%%-*}"
+          IFS='.' read -r MAJ MIN PAT <<< "$CORE"
+          MAJ=${MAJ:-1}; MIN=${MIN:-0}; PAT=${PAT:-0}
+          CODE=$(( MAJ * 10000 + MIN * 100 + PAT ))
+          echo "ANDROID_VERSION_NAME=$VER" >> "$GITHUB_ENV"
+          echo "ANDROID_VERSION_CODE=$CODE" >> "$GITHUB_ENV"
+          echo "Resolved Android version: $VER (versionCode=$CODE)"
+
+      - name: Decode optional Release signing keystore from Secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > /tmp/opensesame-release.jks
+            echo "ANDROID_KEYSTORE_PATH=/tmp/opensesame-release.jks" >> "$GITHUB_ENV"
+            echo "Using persistent Release keystore from GitHub Secrets."
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret configured; signing with build keystore."
+          fi
+
+      - name: Run Android protocol unit tests & build Release APK
+        working-directory: AndroidCompanion
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          gradle testDebugUnitTest assembleRelease \
+            -PAPP_VERSION_NAME="${ANDROID_VERSION_NAME}" \
+            -PAPP_VERSION_CODE="${ANDROID_VERSION_CODE}" \
+            --no-daemon
+
+      - name: Package OpenSesame-Android.apk & SHA-256
+        run: |
+          mkdir -p AndroidCompanion/dist
+          cp AndroidCompanion/app/build/outputs/apk/release/app-release.apk AndroidCompanion/dist/OpenSesame-Android.apk
+          (cd AndroidCompanion/dist && sha256sum OpenSesame-Android.apk > SHA256SUMS-Android.txt)
+          cat AndroidCompanion/dist/SHA256SUMS-Android.txt
+
+      - name: Upload OpenSesame-Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenSesame-Android
+          path: |
+            AndroidCompanion/dist/OpenSesame-Android.apk
+            AndroidCompanion/dist/SHA256SUMS-Android.txt
+          retention-days: 90
+
   publish-release:
-    needs: [build-macos-arm64, build-windows-x64]
+    needs: [build-macos-arm64, build-windows-x64, build-android-apk]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
@@ -194,9 +267,15 @@ jobs:
           name: OpenSesame-Windows-x64
           path: release_assets
 
+      - name: Download Android artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: OpenSesame-Android
+          path: release_assets
+
       - name: Combine SHA256SUMS.txt and generate update-manifest.json
         run: |
-          cat release_assets/SHA256SUMS-macOS.txt release_assets/SHA256SUMS-Windows.txt > release_assets/SHA256SUMS.txt
+          cat release_assets/SHA256SUMS-macOS.txt release_assets/SHA256SUMS-Windows.txt release_assets/SHA256SUMS-Android.txt > release_assets/SHA256SUMS.txt
           cat release_assets/SHA256SUMS.txt
 
           python3 - <<'PY'
@@ -218,7 +297,7 @@ jobs:
               text=True
           ).strip()
           if not tag_note:
-              tag_note = "双平台功能优化与安全更新"
+              tag_note = "三端同步更新与体验优化"
 
           base_dl = f"https://github.com/{repo}/releases/download/{tag}"
           manifest = {
@@ -235,40 +314,50 @@ jobs:
                   "url": f"{base_dl}/OpenSesame-Windows-x64.zip",
                   "sha256": sums["OpenSesame-Windows-x64.zip"],
               },
+              "android_apk": {
+                  "url": f"{base_dl}/OpenSesame-Android.apk",
+                  "sha256": sums["OpenSesame-Android.apk"],
+              },
           }
           with open("release_assets/update-manifest.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, ensure_ascii=False, indent=2)
           print(json.dumps(manifest, ensure_ascii=False, indent=2))
           PY
 
-      - name: Publish unified GitHub Release (macOS + Windows)
+      - name: Publish unified GitHub Release (macOS + Windows + Android)
         uses: softprops/action-gh-release@v2
         with:
           name: 芝麻开门 OpenSesame ${{ github.ref_name }}
           body: |
             ### 芝麻开门（OpenSesame）跨平台近场自动锁屏 / 解锁工具
 
-            纯双端加密（32 字节本地共享密钥 + HMAC-SHA256 防重放），彻底解耦云账号，支持一台 **iPhone「芝麻」** 同时守护 **MacBook 与 Windows 笔记本**。内置应用内检查更新与 SHA-256 校验一键自动升级。
+            纯双端加密（32 字节本地共享密钥 + HMAC-SHA256 防重放），彻底解耦云账号，支持 **iPhone 或 Android「芝麻」** 同时守护 **MacBook 与 Windows 笔记本**。内置应用内检查更新与 SHA-256 校验一键升级。
 
             ---
 
             #### macOS 14+ 版（Apple Silicon M 系列芯片）
             - 下载 **`OpenSesame-macOS-arm64.dmg`**（打开后将 `Suo.app` 拖入「应用程序」）或 **`OpenSesame-macOS-arm64.zip`**。
-            - **首次运行提示说明**：本开源版本采用本地 ad-hoc 签名（未做 Apple 商业公证），若首次打开提示「无法验证开发者」或「已损坏」，请在终端执行一次以下命令后再双击打开：
+            - **首次运行提示说明**：若首次打开提示「无法验证开发者」或「已损坏」，请在终端执行一次：
               ```bash
               xattr -cr /Applications/Suo.app
               ```
+            - 打开后可在「安全防护与自检」中一键 **「安装签名证书」**，后续应用内自动更新将不再重复弹钥匙串确认框。
 
             #### Windows 10/11 笔记本版（x64 · 含模式 A & 模式 B）
             - 下载 **`OpenSesame-Windows-x64.zip`** 并解压：
               - **模式 B（免管理员开箱即用）**：直接双击 **`SesameApp.exe`**，离开自动锁屏并熄屏，靠近自动唤醒屏幕（可直接配合 Windows Hello / PIN）。
               - **模式 A（全自动无感解锁）**：双击 **`Install-ModeA-Admin.bat`**（确认管理员授权）部署 Session 0 后台守护服务与原生 C++ `ICredentialProviderV2` 锁屏插件，在「安全防护与自检」保存本机 Windows 登录密码（仅经 DPAPI 加密存本机）即可走近全自动解锁；卸载运行 **`Uninstall-ModeA-Admin.bat`**。
 
-            #### 配套 iPhone「芝麻」App
-            使用 Xcode 打开本仓库 `iOSCompanion/SuoCompanion.xcodeproj`，选择你的 Personal Team 后 `⌘R` 安装到 iPhone，即可扫码同时绑定多台 Mac 与 Windows 电脑。
+            #### Android 10+ 伴侣端「芝麻」（`.apk` 直接安装）
+            - 在安卓手机直接下载 **`OpenSesame-Android.apk`** 点击安装即可（免谷歌框架，离线扫码）；
+            - 安装后授予蓝牙权限，并建议在 App 内点击 **「后台防杀保活 → 去开启」**（忽略电池优化），即可同时扫码认主多台 MacBook 与 Windows 笔记本。
+
+            #### iPhone 伴侣端「芝麻」（iOS 17+）
+            - 使用 Xcode 打开本仓库 `iOSCompanion/SuoCompanion.xcodeproj`，选择 Personal Team 后 `⌘R` 安装到 iPhone。
           files: |
             release_assets/OpenSesame-macOS-arm64.dmg
             release_assets/OpenSesame-macOS-arm64.zip
             release_assets/OpenSesame-Windows-x64.zip
+            release_assets/OpenSesame-Android.apk
             release_assets/SHA256SUMS.txt
             release_assets/update-manifest.json

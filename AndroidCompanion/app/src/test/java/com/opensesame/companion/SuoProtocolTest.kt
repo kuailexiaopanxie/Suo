@@ -1,0 +1,119 @@
+package com.opensesame.companion
+
+import com.opensesame.companion.core.AppUpdateConstants
+import com.opensesame.companion.core.AppUpdateManifest
+import com.opensesame.companion.core.ChallengeFlags
+import com.opensesame.companion.core.ChallengePacket
+import com.opensesame.companion.core.QrPairingPayload
+import com.opensesame.companion.core.ResponseFlags
+import com.opensesame.companion.core.SemanticVersion
+import com.opensesame.companion.core.SuoCryptoAuth
+import com.opensesame.companion.core.SuoGattConstants
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Base64
+
+class SuoProtocolTest {
+    @Test
+    fun qrPayload_decodesAndValidatesExpiry() {
+        val secret = SuoCryptoAuth.randomBytes(32)
+        val b64 = Base64.getEncoder().encodeToString(secret)
+        val json = """
+            {
+              "v": 1,
+              "macId": "MAC-TEST-001",
+              "macName": "MacBook Pro",
+              "serviceUUID": "${SuoGattConstants.SERVICE_UUID_STRING}",
+              "secretBase64": "$b64",
+              "expiresAt": 1750000180.0
+            }
+        """.trimIndent()
+
+        val payload = QrPairingPayload.decode(json)
+        assertNotNull(payload)
+        assertEquals("MAC-TEST-001", payload!!.macId)
+        assertEquals("MacBook Pro", payload.macName)
+        assertArrayEquals(secret, payload.secretBytes())
+        assertFalse(payload.isExpired(1750000100.0))
+        assertTrue(payload.isExpired(1750000200.0))
+    }
+
+    @Test
+    fun challengeAndSignedResponse_roundTripAndAntiReplay() {
+        val secret = SuoCryptoAuth.randomBytes(32)
+        val wrongSecret = SuoCryptoAuth.randomBytes(32)
+        val macId = "WIN-LAPTOP-42"
+        val challenge = ChallengePacket(
+            version = SuoGattConstants.PROTOCOL_VERSION,
+            flags = ChallengeFlags.SCREEN_LOCKED or ChallengeFlags.HIGH_FREQUENCY_MODE,
+            sequence = 42L,
+            nonce = SuoCryptoAuth.randomBytes(16)
+        )
+
+        val encoded = challenge.encode()
+        assertEquals(22, encoded.size)
+        val decoded = ChallengePacket.decode(encoded)
+        assertEquals(challenge, decoded)
+        assertTrue(decoded!!.isScreenLocked)
+
+        val signed = SuoCryptoAuth.signResponse(
+            challenge = challenge,
+            rssi = -56,
+            flags = ResponseFlags.HEARTBEAT or ResponseFlags.BIOMETRIC_UNLOCK_APPROVED,
+            phoneName = "小螃蟹的安卓手机超级长名字测试截断边界安全",
+            macId = macId,
+            secret = secret
+        )
+
+        val verified = SuoCryptoAuth.verifyResponse(signed, listOf(challenge), macId, secret)
+        assertNotNull(verified)
+        assertEquals(-56, verified!!.rssi)
+        assertEquals(42L, verified.sequence)
+        assertTrue((verified.flags and ResponseFlags.BIOMETRIC_UNLOCK_APPROVED) != 0)
+        assertTrue(verified.phoneName.toByteArray(Charsets.UTF_8).size <= 32)
+        assertTrue(verified.phoneName.startsWith("小螃蟹"))
+
+        // Tamper RSSI -> must fail
+        val tampered = signed.copyOf()
+        tampered[2] = (-30).toByte()
+        assertNull(SuoCryptoAuth.verifyResponse(tampered, listOf(challenge), macId, secret))
+
+        // Wrong secret -> must fail
+        assertNull(SuoCryptoAuth.verifyResponse(signed, listOf(challenge), macId, wrongSecret))
+
+        // Replayed / expired challenge -> must fail
+        val nextChallenge = challenge.copy(sequence = 43L)
+        assertNull(SuoCryptoAuth.verifyResponse(signed, listOf(nextChallenge), macId, secret))
+    }
+
+    @Test
+    fun updateManifest_parsesAndroidApkAndValidatesTrust() {
+        assertTrue(SemanticVersion.parse("v1.0.3")!! > SemanticVersion.parse("1.0.2")!!)
+        assertTrue(SemanticVersion.parse("1.1.0")!! > SemanticVersion.parse("1.1.0-beta.1")!!)
+
+        val json = """
+            {
+              "version": "1.0.3",
+              "tag": "v1.0.3",
+              "notes": "新增 Android 伴侣端",
+              "releaseUrl": "https://github.com/kuailexiaopanxie/Suo/releases/tag/v1.0.3",
+              "android_apk": {
+                "url": "https://github.com/kuailexiaopanxie/Suo/releases/download/v1.0.3/OpenSesame-Android.apk",
+                "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+              }
+            }
+        """.trimIndent()
+        val manifest = AppUpdateManifest.decode(json)
+        assertNotNull(manifest)
+        assertTrue(manifest!!.isNewerThan("1.0.2"))
+        assertFalse(manifest.isNewerThan("1.0.3"))
+        assertTrue(manifest.androidApk!!.isTrustedAndValid)
+        assertFalse(AppUpdateConstants.isTrustedDownloadUrl("http://github.com/a.apk"))
+        assertFalse(AppUpdateConstants.isTrustedDownloadUrl("https://evil.example/a.apk"))
+    }
+}

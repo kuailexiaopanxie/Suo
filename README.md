@@ -41,3 +41,8 @@ killall Suo 2>/dev/null; open dist/Suo.app
 - **模式 B（免管理员开箱即用）**：解压后直接双击 `SesameApp.exe`（自动锁屏、熄屏、靠近点亮屏幕配合 Windows Hello / PIN）。
 - **模式 A（全自动无感解锁）**：解压后双击 `Install-ModeA-Admin.bat` 一键部署 Session 0 后台服务与原生 C++ `ICredentialProviderV2` 锁屏插件（卸载运行 `Uninstall-ModeA-Admin.bat`）。
 - 完整说明与本地编译步骤详见 [Windows/README.md](Windows/README.md)。
+
+### 4. Android 10+ 伴侣端「芝麻」（`AndroidCompanion/` · 直接下载 `.apk` 安装）
+- 直接在 GitHub Releases 页面下载 **`OpenSesame-Android.apk`** 点击安装（零谷歌框架依赖，内置离线扫码、Android Keystore AES-256-GCM 密钥存储、前台守护服务与应用内检查更新）；
+- 支持一台安卓手机同时扫码认主多台 MacBook 与 Windows 笔记本，建议安装后在 App 内开启 **「后台防杀保活」**。
+- 如需后续应用内覆盖更新 `.apk` 始终沿用同一正式签名，可在仓库 **Settings → Secrets → Actions** 配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。

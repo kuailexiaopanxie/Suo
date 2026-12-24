@@ -23,5 +23,14 @@ Windows/dist/
 *.dpapi
 *.p12
 *.mobileprovision
+*.jks
+*.keystore
 .env
 .env.*
+
+# Android / Gradle
+AndroidCompanion/.gradle/
+AndroidCompanion/local.properties
+AndroidCompanion/app/build/
+AndroidCompanion/build/
+
