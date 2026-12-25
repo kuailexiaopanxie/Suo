@@ -85,8 +85,14 @@ class MultiComputerBleManager(context: Context) {
     private class DeviceSession(
         val macId: String,
         val deviceAddress: String,
+        val createdAtMs: Long = System.currentTimeMillis(),
         var gatt: BluetoothGatt? = null,
         var isConnected: Boolean = false,
+        var connectedAtMs: Long = 0L,
+        var lastChallengeAtMs: Long = 0L,
+        var didProbeSilence: Boolean = false,
+        var emptyServiceRetries: Int = 0,
+        var isSubscribed: Boolean = false,
         var servicesDiscovered: Boolean = false,
         var challengeChar: BluetoothGattCharacteristic? = null,
         var responseChar: BluetoothGattCharacteristic? = null,
@@ -102,6 +108,16 @@ class MultiComputerBleManager(context: Context) {
     private var pendingPairingMacId: String? = null
     private var isScanning = false
     private var btReceiverRegistered = false
+    private var watchdogRunning = false
+
+    private val watchdogRunnable: Runnable = object : Runnable {
+        override fun run() {
+            runConnectionWatchdogTick()
+            if (watchdogRunning) {
+                mainHandler.postDelayed(this, 3000L)
+            }
+        }
+    }
 
     private val btStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -167,6 +183,7 @@ class MultiComputerBleManager(context: Context) {
                 btReceiverRegistered = true
             }
             refreshPermissionsAndBluetooth()
+            startWatchdogIfNeeded()
             ensureConnectionsAndScan()
         }
     }
@@ -177,9 +194,87 @@ class MultiComputerBleManager(context: Context) {
             val btOn = btManager?.adapter?.isEnabled == true
             _uiState.update { it.copy(hasBlePermissions = permOk, bluetoothEnabled = btOn) }
             if (permOk && btOn) {
+                startWatchdogIfNeeded()
+                runConnectionWatchdogTick()
                 ensureConnectionsAndScan()
             }
         }
+    }
+
+    private fun startWatchdogIfNeeded() {
+        if (watchdogRunning) return
+        watchdogRunning = true
+        mainHandler.removeCallbacks(watchdogRunnable)
+        mainHandler.postDelayed(watchdogRunnable, 3000L)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun runConnectionWatchdogTick() {
+        val adapter = btManager?.adapter
+        if (!hasBlePermissions(appContext) || adapter == null || !adapter.isEnabled) return
+        val paired = _uiState.value.pairedComputers
+        if (paired.isEmpty()) return
+
+        val now = System.currentTimeMillis()
+        var anyDisconnected = false
+
+        for (comp in paired) {
+            val session = sessionsByMacId[comp.macId]
+            if (session == null) {
+                anyDisconnected = true
+                continue
+            }
+            if (!session.isConnected) {
+                anyDisconnected = true
+                if (now - session.createdAtMs >= 12_000L) {
+                    recoverStaleSession(session, "连接超时，正在重新搜索 ${comp.macName}...")
+                }
+                continue
+            }
+
+            val refMs = if (session.lastChallengeAtMs > 0L) session.lastChallengeAtMs else session.connectedAtMs
+            val silenceMs = now - refMs
+            if (silenceMs >= 12_500L) {
+                recoverStaleSession(session, "连接无心跳响应，正在自动重连 ${comp.macName}...")
+                anyDisconnected = true
+            } else if (silenceMs >= 7_000L && !session.didProbeSilence) {
+                session.didProbeSilence = true
+                val gatt = session.gatt
+                if (gatt != null) {
+                    val ch = session.challengeChar
+                    if (ch != null) {
+                        enqueueOp(session) { gatt.readCharacteristic(ch) }
+                    } else if (!session.servicesDiscovered) {
+                        try { gatt.discoverServices() } catch (_: Exception) {}
+                    }
+                }
+            }
+        }
+
+        if (anyDisconnected && !isScanning) {
+            ensureConnectionsAndScan()
+        }
+    }
+
+    private fun refreshGattCache(gatt: BluetoothGatt): Boolean {
+        return try {
+            val method = gatt.javaClass.getMethod("refresh")
+            (method.invoke(gatt) as? Boolean) == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun recoverStaleSession(session: DeviceSession, statusMessage: String) {
+        if (sessionsByMacId[session.macId] !== session) return
+        session.gatt?.let { refreshGattCache(it) }
+        disconnectSession(session.macId)
+        updateLive(session.macId) {
+            it.copy(isConnected = false, statusMessage = statusMessage)
+        }
+        stopScanning()
+        mainHandler.postDelayed({ ensureConnectionsAndScan() }, 900L)
     }
 
     fun selectComputer(macId: String) {
@@ -350,7 +445,9 @@ class MultiComputerBleManager(context: Context) {
         val comp = _uiState.value.pairedComputers.firstOrNull { it.macId == macId } ?: return
 
         val existing = sessionsByMacId[macId]
-        if (existing != null && (existing.isConnected || existing.gatt != null && existing.deviceAddress == device.address)) {
+        val now = System.currentTimeMillis()
+        if (existing != null && (existing.isConnected ||
+                (existing.gatt != null && existing.deviceAddress == device.address && now - existing.createdAtMs < 10_000L))) {
             return
         }
 
@@ -402,6 +499,11 @@ class MultiComputerBleManager(context: Context) {
                 val comp = _uiState.value.pairedComputers.firstOrNull { it.macId == session.macId }
                 if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                     session.isConnected = true
+                    session.connectedAtMs = System.currentTimeMillis()
+                    session.lastChallengeAtMs = 0L
+                    session.didProbeSilence = false
+                    session.emptyServiceRetries = 0
+                    session.isSubscribed = false
                     session.servicesDiscovered = false
                     updateLive(session.macId) { it.copy(isConnected = true, statusMessage = "已连接 ${comp?.macName ?: "电脑"}，协商加密通道...") }
 
@@ -444,23 +546,76 @@ class MultiComputerBleManager(context: Context) {
             }
         }
 
+        override fun onServiceChanged(gatt: BluetoothGatt) {
+            mainHandler.post {
+                if (sessionsByMacId[session.macId] !== session) return@post
+                val comp = _uiState.value.pairedComputers.firstOrNull { it.macId == session.macId }
+                session.opTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                session.opTimeoutRunnable = null
+                session.opQueue.clear()
+                session.opInFlight = false
+                session.servicesDiscovered = false
+                session.isSubscribed = false
+                session.challengeChar = null
+                session.responseChar = null
+                session.statusChar = null
+                session.latestChallenge = null
+                session.lastChallengeAtMs = 0L
+                session.didProbeSilence = false
+                session.emptyServiceRetries = 0
+
+                updateLive(session.macId) {
+                    it.copy(
+                        isConnected = false,
+                        statusMessage = "检测到 ${comp?.macName ?: "电脑"} 服务重启，正在重新连接..."
+                    )
+                }
+
+                refreshGattCache(gatt)
+                mainHandler.postDelayed({
+                    if (sessionsByMacId[session.macId] === session && session.isConnected) {
+                        try { gatt.discoverServices() } catch (_: Exception) {}
+                    } else {
+                        ensureConnectionsAndScan()
+                    }
+                }, 450L)
+            }
+        }
+
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             mainHandler.post {
-                if (sessionsByMacId[session.macId] !== session || status != BluetoothGatt.GATT_SUCCESS) return@post
-                session.servicesDiscovered = true
-                val service = gatt.getService(SuoGattConstants.SERVICE_UUID) ?: return@post
-                val chChar = service.getCharacteristic(SuoGattConstants.CHALLENGE_CHAR_UUID)
-                val respChar = service.getCharacteristic(SuoGattConstants.RESPONSE_CHAR_UUID)
-                val stChar = service.getCharacteristic(SuoGattConstants.STATUS_CHAR_UUID)
+                if (sessionsByMacId[session.macId] !== session) return@post
+                val comp = _uiState.value.pairedComputers.firstOrNull { it.macId == session.macId }
+                val service = if (status == BluetoothGatt.GATT_SUCCESS) gatt.getService(SuoGattConstants.SERVICE_UUID) else null
+                val chChar = service?.getCharacteristic(SuoGattConstants.CHALLENGE_CHAR_UUID)
+                val respChar = service?.getCharacteristic(SuoGattConstants.RESPONSE_CHAR_UUID)
+                val stChar = service?.getCharacteristic(SuoGattConstants.STATUS_CHAR_UUID)
 
+                if (service == null || chChar == null || respChar == null) {
+                    session.emptyServiceRetries++
+                    if (session.emptyServiceRetries <= 3 && session.isConnected) {
+                        refreshGattCache(gatt)
+                        mainHandler.postDelayed({
+                            if (sessionsByMacId[session.macId] === session && session.isConnected && !session.servicesDiscovered) {
+                                try { gatt.discoverServices() } catch (_: Exception) {}
+                            }
+                        }, 1500L)
+                    } else {
+                        recoverStaleSession(session, "等待 ${comp?.macName ?: "电脑"} 启动后自动重连...")
+                    }
+                    return@post
+                }
+
+                session.servicesDiscovered = true
+                session.emptyServiceRetries = 0
+                session.connectedAtMs = System.currentTimeMillis()
+                session.didProbeSilence = false
                 session.challengeChar = chChar
                 session.responseChar = respChar
                 session.statusChar = stChar
 
-                if (chChar != null) {
-                    enqueueEnableNotification(session, gatt, chChar)
-                    enqueueOp(session) { gatt.readCharacteristic(chChar) }
-                }
+                enqueueEnableNotification(session, gatt, chChar)
+                enqueueOp(session) { gatt.readCharacteristic(chChar) }
                 if (stChar != null) {
                     enqueueEnableNotification(session, gatt, stChar)
                     enqueueOp(session) { gatt.readCharacteristic(stChar) }
@@ -469,7 +624,19 @@ class MultiComputerBleManager(context: Context) {
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            mainHandler.post { completeOp(session) }
+            mainHandler.post {
+                completeOp(session)
+                if (sessionsByMacId[session.macId] !== session) return@post
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    val comp = _uiState.value.pairedComputers.firstOrNull { it.macId == session.macId }
+                    recoverStaleSession(session, "安全订阅失效，正在自动重连 ${comp?.macName ?: "电脑"}...")
+                    return@post
+                }
+                if (descriptor.characteristic?.uuid == SuoGattConstants.CHALLENGE_CHAR_UUID) {
+                    session.isSubscribed = true
+                    updateLive(session.macId) { it.copy(isConnected = true) }
+                }
+            }
         }
 
         override fun onCharacteristicRead(
@@ -525,7 +692,14 @@ class MultiComputerBleManager(context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            mainHandler.post { completeOp(session) }
+            mainHandler.post {
+                completeOp(session)
+                if (sessionsByMacId[session.macId] !== session) return@post
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    val comp = _uiState.value.pairedComputers.firstOrNull { it.macId == session.macId }
+                    recoverStaleSession(session, "通信句柄已失效，正在自动重连 ${comp?.macName ?: "电脑"}...")
+                }
+            }
         }
 
         override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
@@ -603,7 +777,9 @@ class MultiComputerBleManager(context: Context) {
         if (charUuid == SuoGattConstants.CHALLENGE_CHAR_UUID) {
             val challenge = ChallengePacket.decode(data) ?: return
             session.latestChallenge = challenge
-            updateLive(session.macId) { it.copy(isLocked = challenge.isScreenLocked) }
+            session.lastChallengeAtMs = System.currentTimeMillis()
+            session.didProbeSilence = false
+            updateLive(session.macId) { it.copy(isConnected = true, isLocked = challenge.isScreenLocked) }
             val gatt = session.gatt ?: return
             enqueueOp(session) { gatt.readRemoteRssi() }
         }

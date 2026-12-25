@@ -3,10 +3,16 @@ import SwiftUI
 @main
 struct SuoCompanionApp: App {
     @StateObject private var client = CompanionBLEClient()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             ContentView(client: client)
+                .onChange(of: scenePhase) { _, newPhase in
+                    if newPhase == .active {
+                        client.handleAppDidBecomeActive()
+                    }
+                }
         }
     }
 }

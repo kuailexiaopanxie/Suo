@@ -44,6 +44,14 @@ final class CompanionBLEClient: NSObject, ObservableObject {
     private var pendingFlagsByMacId: [String: ResponseFlags] = [:]
     private var pendingPairingMacId: String?
 
+    // Connection health & auto-recovery tracking (handles desktop app restart while BLE ACL stays up)
+    private var connectedAtByMacId: [String: Date] = [:]
+    private var connectingStartedAtByMacId: [String: Date] = [:]
+    private var lastChallengeReceivedAtByMacId: [String: Date] = [:]
+    private var didProbeSilenceByMacId: [String: Bool] = [:]
+    private var serviceRediscoverAttemptsByMacId: [String: Int] = [:]
+    private var watchdogTimer: Timer?
+
     override init() {
         self.customDeviceName = UserDefaults.standard.string(forKey: Self.customDeviceNameKey) ?? ""
         super.init()
@@ -61,6 +69,18 @@ final class CompanionBLEClient: NSObject, ObservableObject {
             queue: .main,
             options: [CBCentralManagerOptionRestoreIdentifierKey: Self.restoreID]
         )
+        startWatchdogIfNeeded()
+    }
+
+    deinit {
+        watchdogTimer?.invalidate()
+    }
+
+    /// Called when the iOS app returns to foreground so any silently stalled links self-heal immediately.
+    func handleAppDidBecomeActive() {
+        startWatchdogIfNeeded()
+        runConnectionWatchdogTick()
+        ensureAllConnectionsAndScan()
     }
 
     var selectedComputer: PairedComputerCredential? {
@@ -202,11 +222,16 @@ final class CompanionBLEClient: NSObject, ObservableObject {
             if let existing = peripheralsByMacId[comp.macId], existing.state == .connected {
                 continue
             }
+            if let existing = peripheralsByMacId[comp.macId], existing.state == .connecting {
+                needsScan = true
+                continue
+            }
             if let uuidStr = comp.peripheralUUIDString,
                let uuid = UUID(uuidString: uuidStr),
                let known = centralManager.retrievePeripherals(withIdentifiers: [uuid]).first {
                 peripheralsByMacId[comp.macId] = known
                 macIdByPeripheralUUID[known.identifier] = comp.macId
+                connectingStartedAtByMacId[comp.macId] = Date()
                 known.delegate = self
                 centralManager.connect(known, options: nil)
             }
@@ -215,12 +240,104 @@ final class CompanionBLEClient: NSObject, ObservableObject {
 
         if needsScan {
             let serviceUUIDs = Array(Set(pairedComputers.map { CBUUID(string: $0.serviceUUID) }))
-            centralManager.scanForPeripherals(
-                withServices: serviceUUIDs,
-                options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
-            )
+            if !centralManager.isScanning {
+                centralManager.scanForPeripherals(
+                    withServices: serviceUUIDs,
+                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+                )
+            }
         } else {
             centralManager.stopScan()
+        }
+        startWatchdogIfNeeded()
+    }
+
+    private func startWatchdogIfNeeded() {
+        guard watchdogTimer == nil else { return }
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.runConnectionWatchdogTick()
+            }
+        }
+    }
+
+    private func runConnectionWatchdogTick() {
+        guard centralManager.state == .poweredOn else { return }
+        guard !pairedComputers.isEmpty else {
+            centralManager.stopScan()
+            return
+        }
+
+        let now = Date()
+        var anyDisconnected = false
+
+        for comp in pairedComputers {
+            let macId = comp.macId
+            guard let p = peripheralsByMacId[macId] else {
+                anyDisconnected = true
+                continue
+            }
+
+            switch p.state {
+            case .connected:
+                let refDate = lastChallengeReceivedAtByMacId[macId] ?? connectedAtByMacId[macId] ?? now
+                let silence = now.timeIntervalSince(refDate)
+                if silence >= 12.0 {
+                    recoverStaleConnection(
+                        for: macId,
+                        statusMessage: "连接无心跳响应，正在自动重连 \(comp.macName)..."
+                    )
+                    anyDisconnected = true
+                } else if silence >= 7.0 && didProbeSilenceByMacId[macId] != true {
+                    didProbeSilenceByMacId[macId] = true
+                    if let ch = challengeChars[macId] {
+                        p.readValue(for: ch)
+                    }
+                    p.discoverServices([CBUUID(string: comp.serviceUUID)])
+                }
+
+            case .connecting:
+                anyDisconnected = true
+                if let started = connectingStartedAtByMacId[macId], now.timeIntervalSince(started) >= 15.0 {
+                    recoverStaleConnection(
+                        for: macId,
+                        statusMessage: "正在重新搜索 \(comp.macName)..."
+                    )
+                }
+
+            default:
+                anyDisconnected = true
+            }
+        }
+
+        if anyDisconnected && !centralManager.isScanning {
+            ensureAllConnectionsAndScan()
+        }
+    }
+
+    private func recoverStaleConnection(for macId: String, statusMessage: String) {
+        challengeChars.removeValue(forKey: macId)
+        responseChars.removeValue(forKey: macId)
+        statusChars.removeValue(forKey: macId)
+        latestChallenges.removeValue(forKey: macId)
+        connectedAtByMacId.removeValue(forKey: macId)
+        connectingStartedAtByMacId.removeValue(forKey: macId)
+        lastChallengeReceivedAtByMacId.removeValue(forKey: macId)
+        didProbeSilenceByMacId.removeValue(forKey: macId)
+        serviceRediscoverAttemptsByMacId.removeValue(forKey: macId)
+
+        updateLiveState(for: macId) {
+            $0.isConnected = false
+            $0.statusMessage = statusMessage
+        }
+
+        if let p = peripheralsByMacId.removeValue(forKey: macId) {
+            centralManager.cancelPeripheralConnection(p)
+        }
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            self?.ensureAllConnectionsAndScan()
         }
     }
 
@@ -232,6 +349,12 @@ final class CompanionBLEClient: NSObject, ObservableObject {
         challengeChars.removeValue(forKey: macId)
         responseChars.removeValue(forKey: macId)
         statusChars.removeValue(forKey: macId)
+        latestChallenges.removeValue(forKey: macId)
+        connectedAtByMacId.removeValue(forKey: macId)
+        connectingStartedAtByMacId.removeValue(forKey: macId)
+        lastChallengeReceivedAtByMacId.removeValue(forKey: macId)
+        didProbeSilenceByMacId.removeValue(forKey: macId)
+        serviceRediscoverAttemptsByMacId.removeValue(forKey: macId)
         updateLiveState(for: macId) { $0.isConnected = false }
     }
 
@@ -346,10 +469,13 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
                 self.macIdByPeripheralUUID[p.identifier] = macId
                 p.delegate = self
                 if p.state == .connected {
+                    self.connectedAtByMacId[macId] = Date()
+                    self.didProbeSilenceByMacId[macId] = false
                     self.updateLiveState(for: macId) { $0.isConnected = true }
                     p.discoverServices([CBUUID(string: SuoGATTConstants.serviceUUIDString)])
                 }
             }
+            self.startWatchdogIfNeeded()
         }
     }
 
@@ -389,6 +515,7 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
 
             self.peripheralsByMacId[macId] = peripheral
             self.macIdByPeripheralUUID[peripheral.identifier] = macId
+            self.connectingStartedAtByMacId[macId] = Date()
             peripheral.delegate = self
             central.connect(peripheral, options: nil)
             self.updateLiveState(for: macId) { $0.statusMessage = "发现 \(comp.macName)，正在建立加密链路..." }
@@ -400,6 +527,11 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
             guard let macId = self.resolveMacId(for: peripheral) else { return }
             self.peripheralsByMacId[macId] = peripheral
             self.macIdByPeripheralUUID[peripheral.identifier] = macId
+            self.connectedAtByMacId[macId] = Date()
+            self.connectingStartedAtByMacId.removeValue(forKey: macId)
+            self.lastChallengeReceivedAtByMacId.removeValue(forKey: macId)
+            self.didProbeSilenceByMacId[macId] = false
+            self.serviceRediscoverAttemptsByMacId[macId] = 0
             peripheral.delegate = self
             self.updateLiveState(for: macId) { $0.isConnected = true }
 
@@ -425,6 +557,23 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
 
+    nonisolated func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        Task { @MainActor in
+            if let macId = self.macIdByPeripheralUUID[peripheral.identifier] ?? self.resolveMacId(for: peripheral) {
+                self.connectingStartedAtByMacId.removeValue(forKey: macId)
+                if self.peripheralsByMacId[macId]?.identifier == peripheral.identifier {
+                    self.peripheralsByMacId.removeValue(forKey: macId)
+                }
+                self.updateLiveState(for: macId) {
+                    $0.isConnected = false
+                    $0.statusMessage = "连接未完成，正在自动重试..."
+                }
+            }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            self.ensureAllConnectionsAndScan()
+        }
+    }
+
     nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         Task { @MainActor in
             guard let macId = self.macIdByPeripheralUUID[peripheral.identifier]
@@ -434,13 +583,61 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
             self.challengeChars.removeValue(forKey: macId)
             self.responseChars.removeValue(forKey: macId)
             self.statusChars.removeValue(forKey: macId)
+            self.latestChallenges.removeValue(forKey: macId)
+            self.connectedAtByMacId.removeValue(forKey: macId)
+            self.connectingStartedAtByMacId.removeValue(forKey: macId)
+            self.lastChallengeReceivedAtByMacId.removeValue(forKey: macId)
+            self.didProbeSilenceByMacId.removeValue(forKey: macId)
+            self.serviceRediscoverAttemptsByMacId.removeValue(forKey: macId)
+
             if let comp = self.pairedComputers.first(where: { $0.macId == macId }) {
                 self.updateLiveState(for: macId) {
                     $0.isConnected = false
-                    $0.statusMessage = "已离开 \(comp.macName) 范围，靠近后自动重连..."
+                    $0.statusMessage = "已断开 \(comp.macName)，靠近或软件重启后自动重连..."
                 }
                 // Re-arm hardware background auto-connect!
+                self.peripheralsByMacId[macId] = peripheral
+                self.connectingStartedAtByMacId[macId] = Date()
+                peripheral.delegate = self
                 central.connect(peripheral, options: nil)
+                self.ensureAllConnectionsAndScan()
+            }
+        }
+    }
+
+    /// Fires when the Mac/Windows app quits or restarts and tears down / recreates its GATT service
+    /// while the OS-level BLE ACL connection remains alive.
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
+        let affectsOurService = invalidatedServices.isEmpty || invalidatedServices.contains {
+            $0.uuid.uuidString.uppercased() == SuoGATTConstants.serviceUUIDString
+        }
+        guard affectsOurService else { return }
+
+        Task { @MainActor in
+            guard let macId = self.macIdByPeripheralUUID[peripheral.identifier]
+                ?? self.resolveMacId(for: peripheral),
+                  let comp = self.pairedComputers.first(where: { $0.macId == macId }) else {
+                return
+            }
+            self.challengeChars.removeValue(forKey: macId)
+            self.responseChars.removeValue(forKey: macId)
+            self.statusChars.removeValue(forKey: macId)
+            self.latestChallenges.removeValue(forKey: macId)
+            self.lastChallengeReceivedAtByMacId.removeValue(forKey: macId)
+            self.didProbeSilenceByMacId[macId] = false
+            self.serviceRediscoverAttemptsByMacId[macId] = 0
+
+            self.updateLiveState(for: macId) {
+                $0.isConnected = false
+                $0.statusMessage = "检测到 \(comp.macName) 服务重启，正在重新连接..."
+            }
+
+            let svcUUID = CBUUID(string: comp.serviceUUID)
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            if self.peripheralsByMacId[macId]?.identifier == peripheral.identifier,
+               peripheral.state == .connected {
+                peripheral.discoverServices([svcUUID])
+            } else {
                 self.ensureAllConnectionsAndScan()
             }
         }
@@ -453,8 +650,44 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
             CBUUID(string: SuoGATTConstants.responseCharUUIDString),
             CBUUID(string: SuoGATTConstants.statusCharUUIDString)
         ]
-        for svc in services {
-            peripheral.discoverCharacteristics(targetUUIDs, for: svc)
+        let matching = services.filter { $0.uuid.uuidString.uppercased() == SuoGATTConstants.serviceUUIDString }
+
+        if error == nil, !matching.isEmpty {
+            Task { @MainActor in
+                if let macId = self.macIdByPeripheralUUID[peripheral.identifier] {
+                    self.serviceRediscoverAttemptsByMacId[macId] = 0
+                }
+            }
+            for svc in matching {
+                peripheral.discoverCharacteristics(targetUUIDs, for: svc)
+            }
+            return
+        }
+
+        // Computer app may currently be mid-restart: retry discovery a few times, then cycle connection & scan
+        Task { @MainActor in
+            guard let macId = self.macIdByPeripheralUUID[peripheral.identifier]
+                ?? self.resolveMacId(for: peripheral),
+                  let comp = self.pairedComputers.first(where: { $0.macId == macId }) else {
+                return
+            }
+            let attempts = (self.serviceRediscoverAttemptsByMacId[macId] ?? 0) + 1
+            self.serviceRediscoverAttemptsByMacId[macId] = attempts
+
+            if attempts <= 3 && peripheral.state == .connected {
+                let svcUUID = CBUUID(string: comp.serviceUUID)
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if self.peripheralsByMacId[macId]?.identifier == peripheral.identifier,
+                   peripheral.state == .connected,
+                   self.challengeChars[macId] == nil {
+                    peripheral.discoverServices([svcUUID])
+                }
+            } else {
+                self.recoverStaleConnection(
+                    for: macId,
+                    statusMessage: "等待 \(comp.macName) 启动后自动重连..."
+                )
+            }
         }
     }
 
@@ -462,14 +695,24 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
         let chars = service.characteristics ?? []
         Task { @MainActor in
             guard let macId = self.macIdByPeripheralUUID[peripheral.identifier] else { return }
+            if error != nil {
+                if let comp = self.pairedComputers.first(where: { $0.macId == macId }) {
+                    self.recoverStaleConnection(for: macId, statusMessage: "正在刷新 \(comp.macName) 连接...")
+                }
+                return
+            }
+            var foundChallenge = false
+            var foundResponse = false
             for ch in chars {
                 switch ch.uuid.uuidString.uppercased() {
                 case SuoGATTConstants.challengeCharUUIDString:
                     self.challengeChars[macId] = ch
+                    foundChallenge = true
                     peripheral.setNotifyValue(true, for: ch)
                     peripheral.readValue(for: ch)
                 case SuoGATTConstants.responseCharUUIDString:
                     self.responseChars[macId] = ch
+                    foundResponse = true
                 case SuoGATTConstants.statusCharUUIDString:
                     self.statusChars[macId] = ch
                     peripheral.setNotifyValue(true, for: ch)
@@ -478,6 +721,40 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
                     break
                 }
             }
+            if foundChallenge && foundResponse {
+                self.connectedAtByMacId[macId] = Date()
+                self.didProbeSilenceByMacId[macId] = false
+                self.serviceRediscoverAttemptsByMacId[macId] = 0
+                self.updateLiveState(for: macId) { $0.isConnected = true }
+            }
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard error != nil,
+              characteristic.uuid.uuidString.uppercased() == SuoGATTConstants.challengeCharUUIDString else {
+            return
+        }
+        Task { @MainActor in
+            guard let macId = self.macIdByPeripheralUUID[peripheral.identifier],
+                  let comp = self.pairedComputers.first(where: { $0.macId == macId }) else {
+                return
+            }
+            self.recoverStaleConnection(for: macId, statusMessage: "安全订阅已失效，正在自动重连 \(comp.macName)...")
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard error != nil,
+              characteristic.uuid.uuidString.uppercased() == SuoGATTConstants.responseCharUUIDString else {
+            return
+        }
+        Task { @MainActor in
+            guard let macId = self.macIdByPeripheralUUID[peripheral.identifier],
+                  let comp = self.pairedComputers.first(where: { $0.macId == macId }) else {
+                return
+            }
+            self.recoverStaleConnection(for: macId, statusMessage: "通信句柄已过期，正在自动重连 \(comp.macName)...")
         }
     }
 
@@ -495,7 +772,12 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
             if uuidStr == SuoGATTConstants.challengeCharUUIDString,
                let challenge = ChallengePacket.decode(data) {
                 self.latestChallenges[macId] = challenge
-                self.updateLiveState(for: macId) { $0.isLocked = challenge.flags.contains(.macScreenLocked) }
+                self.lastChallengeReceivedAtByMacId[macId] = Date()
+                self.didProbeSilenceByMacId[macId] = false
+                self.updateLiveState(for: macId) {
+                    $0.isConnected = true
+                    $0.isLocked = challenge.flags.contains(.macScreenLocked)
+                }
                 // Measure fresh RF RSSI immediately after receiving this over-the-air Challenge packet!
                 peripheral.readRSSI()
             }
