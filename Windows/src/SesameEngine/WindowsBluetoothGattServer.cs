@@ -200,7 +200,7 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         }
         if (!_peripheralRoleSupported)
         {
-            PairingStateChanged?.Invoke(PairingUiPhase.Failed, "", null, "当前蓝牙适配器不支持 BLE 外设模式，无法与 iPhone 伴侣配对");
+            PairingStateChanged?.Invoke(PairingUiPhase.Failed, "", null, "当前蓝牙适配器不支持 BLE 外设模式，无法与手机伴侣配对");
             return;
         }
 
@@ -221,7 +221,7 @@ public sealed class WindowsBluetoothGattServer : IDisposable
 
         await EnsureServiceAndAdvertisingAsync();
         RescheduleChallengeTimer();
-        PairingStateChanged?.Invoke(PairingUiPhase.WaitingForQrScan, qrString, expiresAt, "等待 iPhone 扫描二维码");
+        PairingStateChanged?.Invoke(PairingUiPhase.WaitingForQrScan, qrString, expiresAt, "等待手机扫描二维码");
         EmitDiagnostics();
     }
 
@@ -628,7 +628,7 @@ public sealed class WindowsBluetoothGattServer : IDisposable
 
                     verified = v;
                     newlyPairedSecret = (byte[])pendingSecret.Clone();
-                    newlyPairedPhoneName = string.IsNullOrWhiteSpace(v.PhoneName) ? "iPhone" : v.PhoneName;
+                    newlyPairedPhoneName = string.IsNullOrWhiteSpace(v.PhoneName) ? "手机" : v.PhoneName;
                 }
             }
 
@@ -679,7 +679,7 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         int intervalMs = 0;
         double? filtered;
         IReadOnlyList<RssiSample> history;
-        string phoneLabel = string.IsNullOrWhiteSpace(verified.PhoneName) ? "iPhone" : verified.PhoneName;
+        string phoneLabel = string.IsNullOrWhiteSpace(verified.PhoneName) ? "手机" : verified.PhoneName;
 
         lock (_gate)
         {

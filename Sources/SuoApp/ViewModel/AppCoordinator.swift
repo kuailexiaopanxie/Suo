@@ -237,7 +237,7 @@ public final class AppCoordinator: ObservableObject {
         let custom = config.companionCustomName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !custom.isEmpty { return custom }
         let name = config.companionPeerName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? "iPhone" : name
+        return name.isEmpty ? "手机" : name
     }
 
     public func updateCustomCompanionName(_ newName: String) {
@@ -373,7 +373,7 @@ public final class AppCoordinator: ObservableObject {
         if !config.hasCompanionSecret {
             return MenuBarAlertSpec(
                 kind: .unpaired,
-                reason: "尚未认主 iPhone",
+                reason: "尚未认主手机",
                 severity: .warning,
                 primaryActionTitle: "扫码认主",
                 detailsTab: .pairing
@@ -517,7 +517,7 @@ public final class AppCoordinator: ObservableObject {
     public func startCompanionQRPairing() {
         let macName = Host.current().localizedName ?? "MacBook"
         companionServer.startQRPairing(macID: config.macDeviceID.uuidString, macName: macName)
-        logEvent("已生成 3 分钟一次性暗号码，请用 iPhone「芝麻」扫码认主")
+        logEvent("已生成 3 分钟一次性暗号码，请用手机「芝麻」扫码认主")
     }
 
     public func cancelCompanionQRPairing() {
@@ -665,7 +665,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func startCalibrationStep1Near() {
         guard config.hasBoundTarget else {
-            calibrationPhase = .failed("请先用 iPhone「芝麻」完成扫码认主")
+            calibrationPhase = .failed("请先用手机「芝麻」完成扫码认主")
             return
         }
         calibrationTimer?.invalidate()
@@ -815,7 +815,7 @@ public final class AppCoordinator: ObservableObject {
                 guard let self else { return }
                 if self.lastSampleIntervalMs != intervalMs { self.lastSampleIntervalMs = intervalMs }
                 let trimmedPhone = phoneName.trimmingCharacters(in: .whitespacesAndNewlines)
-                let isGeneric = trimmedPhone.isEmpty || trimmedPhone == "iPhone" || trimmedPhone == "iPhone 伴侣" || trimmedPhone == "已绑定 iPhone"
+                let isGeneric = trimmedPhone.isEmpty || trimmedPhone == "iPhone" || trimmedPhone == "iPhone 伴侣" || trimmedPhone == "已绑定 iPhone" || trimmedPhone == "手机" || trimmedPhone == "手机伴侣"
                 if !trimmedPhone.isEmpty {
                     if !isGeneric && self.config.companionPeerName != trimmedPhone {
                         self.config.companionPeerName = trimmedPhone

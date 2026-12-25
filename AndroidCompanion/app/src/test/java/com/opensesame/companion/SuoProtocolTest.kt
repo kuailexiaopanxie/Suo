@@ -1,9 +1,13 @@
 package com.opensesame.companion
 
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
 import com.opensesame.companion.core.AppUpdateConstants
 import com.opensesame.companion.core.AppUpdateManifest
 import com.opensesame.companion.core.ChallengeFlags
 import com.opensesame.companion.core.ChallengePacket
+import com.opensesame.companion.core.QrLumaDecoder
 import com.opensesame.companion.core.QrPairingPayload
 import com.opensesame.companion.core.ResponseFlags
 import com.opensesame.companion.core.SemanticVersion
@@ -115,5 +119,53 @@ class SuoProtocolTest {
         assertTrue(manifest.androidApk!!.isTrustedAndValid)
         assertFalse(AppUpdateConstants.isTrustedDownloadUrl("http://github.com/a.apk"))
         assertFalse(AppUpdateConstants.isTrustedDownloadUrl("https://evil.example/a.apk"))
+    }
+
+    @Test
+    fun qrLumaDecoder_decodesDensePairingQrWithXiaomiPaddedRowStride() {
+        val secret = SuoCryptoAuth.randomBytes(32)
+        val b64 = Base64.getEncoder().encodeToString(secret)
+        val json = """{"expiresAt":1850000180.0,"macId":"E109B229-8354-4804-AE74-A936145DEB6D","macName":"小螃蟹的 MacBook Pro","secretBase64":"$b64","serviceUUID":"${SuoGattConstants.SERVICE_UUID_STRING}","v":1}"""
+
+        val frameW = 640
+        val frameH = 480
+        val rowStride = 768 // Simulates Xiaomi/Qualcomm 128-byte aligned Y-plane padding!
+        val qrSize = 320
+        val matrix = QRCodeWriter().encode(
+            json,
+            BarcodeFormat.QR_CODE,
+            qrSize,
+            qrSize,
+            mapOf(EncodeHintType.CHARACTER_SET to "UTF-8")
+        )
+
+        // Last row omits trailing stride padding (real Android Camera2 buffer size behavior)
+        val rawY = ByteArray(rowStride * (frameH - 1) + frameW) { 0xE8.toByte() }
+        // Fill stride padding columns with non-white garbage so unstripped decoding would fail
+        for (row in 0 until frameH - 1) {
+            for (col in frameW until rowStride) {
+                rawY[row * rowStride + col] = ((row * 31 + col) and 0xFF).toByte()
+            }
+        }
+        val offsetX = (frameW - qrSize) / 2
+        val offsetY = (frameH - qrSize) / 2
+        for (y in 0 until qrSize) {
+            for (x in 0 until qrSize) {
+                if (matrix.get(x, y)) {
+                    rawY[(offsetY + y) * rowStride + (offsetX + x)] = 0x10.toByte()
+                }
+            }
+        }
+
+        val tight = QrLumaDecoder.extractTightLuma(rawY, frameW, frameH, rowStride, pixelStride = 1)
+        assertEquals(frameW * frameH, tight.size)
+
+        val decodedText = QrLumaDecoder.decodeQrFromTightLuma(tight, frameW, frameH)
+        assertNotNull(decodedText)
+        val parsed = QrPairingPayload.decode(decodedText!!)
+        assertNotNull(parsed)
+        assertEquals("E109B229-8354-4804-AE74-A936145DEB6D", parsed!!.macId)
+        assertEquals("小螃蟹的 MacBook Pro", parsed.macName)
+        assertArrayEquals(secret, parsed.secretBytes())
     }
 }

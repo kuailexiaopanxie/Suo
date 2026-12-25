@@ -59,7 +59,7 @@
                     <!-- ==================== TAB 1: 设备认主 ==================== -->
                     <StackPanel x:Name="PairingPane">
                         <DockPanel Margin="2,0,2,12">
-                            <TextBlock Text="将 iPhone 与这台 Windows 电脑建立安全连接" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" DockPanel.Dock="Left" VerticalAlignment="Center" />
+                            <TextBlock Text="将手机与这台 Windows 电脑建立安全连接" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" DockPanel.Dock="Left" VerticalAlignment="Center" />
                             <TextBlock x:Name="EngineModeTag" Text="轻量模式 B" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
                         </DockPanel>
 
@@ -83,7 +83,7 @@
 
                                     <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
                                         <StackPanel x:Name="DeviceNameDisplayRow" Orientation="Horizontal">
-                                            <TextBlock x:Name="BoundDeviceNameText" Text="尚未认主 iPhone" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                            <TextBlock x:Name="BoundDeviceNameText" Text="尚未认主手机" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
                                             <Button x:Name="RenameDeviceBtn" Content="✎" Style="{StaticResource GhostTextButtonStyle}" Margin="6,0,0,0" ToolTip="修改展示名称" Visibility="Collapsed" Click="RenameDeviceBtn_Click" />
                                             <TextBlock x:Name="PairingBadgeText" Text="未认主" FontSize="11.5" FontWeight="Medium" Foreground="{DynamicResource TextMutedBrush}" Margin="8,0,0,0" VerticalAlignment="Center" />
                                         </StackPanel>
@@ -107,12 +107,12 @@
                                         </Border>
                                         <StackPanel VerticalAlignment="Center">
                                             <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-                                                <TextBlock x:Name="QrTitleText" Text="等待 iPhone 扫描二维码" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                                <TextBlock x:Name="QrTitleText" Text="等待手机扫描二维码" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
                                                 <Border Background="{DynamicResource SoftButtonFillBrush}" CornerRadius="4" Padding="6,2" Margin="8,0,0,0">
                                                     <TextBlock x:Name="QrCountdownText" Text="剩余 03:00" FontSize="11" FontFamily="Consolas" Foreground="{DynamicResource TextSecondaryBrush}" />
                                                 </Border>
                                             </StackPanel>
-                                            <TextBlock Text="打开 iPhone「芝麻」App 扫描左侧二维码，即可与这台 Windows 电脑建立安全连接；支持与 MacBook 同时守护，无需登录云账号。"
+                                            <TextBlock Text="打开手机「芝麻」App 扫描左侧二维码，即可与这台 Windows 电脑建立安全连接；支持与 MacBook 同时守护，无需登录云账号。"
                                                        FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,0,0,10" />
                                             <StackPanel Orientation="Horizontal">
                                                 <Button Content="重新生成二维码" Style="{StaticResource SoftButtonStyle}" Padding="10,4.5" FontSize="11.5" Margin="0,0,8,0" Click="GenerateQrBtn_Click" />
@@ -392,7 +392,7 @@
                                             </StackPanel>
                                             <StackPanel Margin="0,0,10,0">
                                                 <TextBlock Text="Windows 登录凭据（仅存本机安全存储）" FontSize="13" FontWeight="Medium" Foreground="{DynamicResource TextPrimaryBrush}" />
-                                                <TextBlock x:Name="WinCredStatusText" Text="尚未保存，密码经 DPAPI 加密仅存本机，永不发往 iPhone" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,1.5,0,0" />
+                                                <TextBlock x:Name="WinCredStatusText" Text="尚未保存，密码经 DPAPI 加密仅存本机，永不发往手机" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,1.5,0,0" />
                                             </StackPanel>
                                         </DockPanel>
                                         <TextBlock x:Name="WinCredFeedbackText" Visibility="Collapsed" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,6,0,0" />

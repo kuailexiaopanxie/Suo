@@ -120,7 +120,7 @@ public partial class SettingsWindow : Window
                 ? "运行于模式 A 后台服务"
                 : "运行于轻量模式 B（免管理员）";
 
-            BoundDeviceNameText.Text = s.Config.HasCompanionSecret ? s.Config.ActiveTargetDisplayName : "尚未认主 iPhone";
+            BoundDeviceNameText.Text = s.Config.HasCompanionSecret ? s.Config.ActiveTargetDisplayName : "尚未认主手机";
             RenameDeviceBtn.Visibility = s.Config.HasCompanionSecret ? Visibility.Visible : Visibility.Collapsed;
             UnbindBtn.Visibility = s.Config.HasCompanionSecret ? Visibility.Visible : Visibility.Collapsed;
             GenerateQrBtn.Content = s.Config.HasCompanionSecret ? "重新生成暗号" : "生成配对二维码";
@@ -140,13 +140,13 @@ public partial class SettingsWindow : Window
                 : SesameBackendClient.HasActiveCredentialMismatch(s)
                     ? "身份验证失败，请点击「重新生成暗号」重新扫码"
                     : fresh
-                        ? $"已认主 iPhone，设备身份验证正常 · {SesameBackendClient.ReferenceDistanceText(s.CurrentFilteredRssi, s.Config.CalibratedNearRssi)}"
-                        : s.IsCompanionConnected ? "芝麻已连接，正在完成身份验证..." : "已认主，等待 iPhone 靠近自动重连";
+                        ? $"已认主手机，设备身份验证正常 · {SesameBackendClient.ReferenceDistanceText(s.CurrentFilteredRssi, s.Config.CalibratedNearRssi)}"
+                        : s.IsCompanionConnected ? "芝麻已连接，正在完成身份验证..." : "已认主，等待手机靠近自动重连";
 
             if (s.PairingPhase == PairingUiPhase.WaitingForQrScan && !string.IsNullOrEmpty(s.PairingQrContent))
             {
                 QrAreaBorder.Visibility = Visibility.Visible;
-                QrTitleText.Text = "等待 iPhone 扫描二维码";
+                QrTitleText.Text = "等待手机扫描二维码";
                 if (s.PairingQrExpiresAt is DateTimeOffset exp)
                 {
                     int secs = Math.Max(0, (int)Math.Ceiling((exp - DateTimeOffset.UtcNow).TotalSeconds));
@@ -249,7 +249,7 @@ public partial class SettingsWindow : Window
             ClearWinCredBtn.Visibility = s.HasStoredWindowsCredential ? Visibility.Visible : Visibility.Collapsed;
             WinCredStatusText.Text = s.HasStoredWindowsCredential
                 ? $"已加密保存账户 {s.StoredWindowsAccountName}，密码仅存本机 DPAPI"
-                : "尚未保存，密码经 Windows DPAPI 加密仅存本机，永不发往 iPhone";
+                : "尚未保存，密码经 Windows DPAPI 加密仅存本机，永不发往手机";
 
             // Technical Diagnostics Drawer (100% Real Telemetry)
             var d = s.Diagnostics;

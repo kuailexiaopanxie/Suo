@@ -289,7 +289,7 @@ public sealed class SesameBackendClient : IDisposable
         if (s.BluetoothHealth != BluetoothHealthReason.None)
             return new UiAlertSpec("BT_OFF", "Windows 蓝牙未开启", UiSeverity.Error, "重试连接", 2);
         if (!s.Config.HasCompanionSecret)
-            return new UiAlertSpec("UNPAIRED", "尚未认主 iPhone", UiSeverity.Warning, "扫码认主", 0);
+            return new UiAlertSpec("UNPAIRED", "尚未认主手机", UiSeverity.Warning, "扫码认主", 0);
         if (s.State.Kind == ProximityStateKind.CircuitBroken)
             return new UiAlertSpec("CIRCUIT_BROKEN", "自动解锁连续失败已暂停", UiSeverity.Error, "重新保存", 2);
         if (s.Config.IsMonitoringEnabled)

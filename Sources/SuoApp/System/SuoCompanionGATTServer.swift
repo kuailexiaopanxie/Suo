@@ -478,7 +478,7 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
             awaitingResponseSinceLastChallenge = false
             rssiFilter.reset()
 
-            let phoneLabel = verified.phoneName.isEmpty ? "iPhone" : verified.phoneName
+            let phoneLabel = verified.phoneName.isEmpty ? "手机" : verified.phoneName
             DispatchQueue.main.async { [weak self] in
                 self?.onPairingCompleted?(phoneLabel, pendingSecret)
             }
@@ -529,7 +529,7 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
         }
         lastVerifiedResponseAt = now
 
-        let phoneLabel = verified.phoneName.isEmpty ? "iPhone 伴侣" : verified.phoneName
+        let phoneLabel = verified.phoneName.isEmpty ? "手机伴侣" : verified.phoneName
 
         if verified.flags.contains(.remoteLockRequested) {
             DispatchQueue.main.async { [weak self] in

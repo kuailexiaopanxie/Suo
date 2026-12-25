@@ -439,7 +439,7 @@ public sealed class SesameCoordinatorEngine : IDisposable
             if (!_config.HasCompanionSecret)
             {
                 _calibrationPhase = CalibrationUiPhase.Failed;
-                _calibrationMessage = "请先用 iPhone「芝麻」完成扫码认主";
+                _calibrationMessage = "请先用手机「芝麻」完成扫码认主";
                 NotifySnapshotChanged();
                 return;
             }
@@ -475,7 +475,7 @@ public sealed class SesameCoordinatorEngine : IDisposable
                     if (_calibrationSamples.Count == 0)
                     {
                         _calibrationPhase = CalibrationUiPhase.Failed;
-                        _calibrationMessage = "未收到有效手机信号，请确保 iPhone「芝麻」处于连接状态";
+                        _calibrationMessage = "未收到有效手机信号，请确保手机「芝麻」处于连接状态";
                     }
                     else
                     {
@@ -612,7 +612,7 @@ public sealed class SesameCoordinatorEngine : IDisposable
             {
                 _lastSampleIntervalMs = intervalMs;
                 var trimmed = phoneName.Trim();
-                bool isGeneric = string.IsNullOrEmpty(trimmed) || trimmed == "iPhone" || trimmed == "iPhone 伴侣";
+                bool isGeneric = string.IsNullOrEmpty(trimmed) || trimmed == "iPhone" || trimmed == "iPhone 伴侣" || trimmed == "手机" || trimmed == "手机伴侣";
                 if (!string.IsNullOrEmpty(trimmed))
                 {
                     if (!isGeneric && _config.CompanionPeerName != trimmed)

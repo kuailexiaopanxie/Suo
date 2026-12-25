@@ -183,7 +183,7 @@ public sealed class ProximityConfig
             if (!HasCompanionSecret) return "尚未认主";
             if (!string.IsNullOrWhiteSpace(CompanionCustomName)) return CompanionCustomName.Trim();
             if (!string.IsNullOrWhiteSpace(CompanionPeerName)) return CompanionPeerName.Trim();
-            return "iPhone";
+            return "手机";
         }
     }
 

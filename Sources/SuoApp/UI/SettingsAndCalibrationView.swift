@@ -170,7 +170,7 @@ struct SettingsAndCalibrationView: View {
 
                 Spacer()
 
-                Text("将 iPhone 与这台 Mac 建立安全连接")
+                Text("将手机与这台 Mac 建立安全连接")
                     .font(.system(size: 11.5))
                     .foregroundStyle(SesameTheme.textMuted)
             }
@@ -199,7 +199,7 @@ struct SettingsAndCalibrationView: View {
                             }
                         } else {
                             HStack(spacing: 7) {
-                                Text(coordinator.config.hasCompanionSecret ? coordinator.boundDeviceShortName : "尚未认主 iPhone")
+                                Text(coordinator.config.hasCompanionSecret ? coordinator.boundDeviceShortName : "尚未认主手机")
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundStyle(SesameTheme.textPrimary)
 
@@ -361,10 +361,10 @@ struct SettingsAndCalibrationView: View {
 
             // Bottom Quiet Utility Row
             HStack(spacing: 6) {
-                Text("iPhone 端「芝麻」未安装？")
+                Text("手机端「芝麻」未安装？")
                     .font(.system(size: 12))
                     .foregroundStyle(SesameTheme.textSecondary)
-                Text("用 Xcode 打开 iOSCompanion/SuoCompanion.xcodeproj 编译到真机")
+                Text("Android 直接安装 APK，iPhone 用 Xcode 打开 iOSCompanion 编译")
                     .font(.system(size: 12))
                     .foregroundStyle(SesameTheme.textMuted)
                     .lineLimit(1)
@@ -412,15 +412,15 @@ struct SettingsAndCalibrationView: View {
             return "身份验证失败，请点击「重新生成暗号」重新扫码"
         }
         if coordinator.hasActiveResponseTimeout {
-            return "手机响应超时，请确保 iPhone 蓝牙开启且「芝麻」在后台运行"
+            return "手机响应超时，请确保手机蓝牙开启且「芝麻」在后台运行"
         }
         if coordinator.hasFreshVerifiedResponse {
-            return "已认主 iPhone，设备身份验证正常 · \(coordinator.currentReferenceDistanceText)"
+            return "已认主手机，设备身份验证正常 · \(coordinator.currentReferenceDistanceText)"
         }
         if coordinator.isCompanionConnected {
             return "芝麻已连接，正在完成身份验证..."
         }
-        return "已认主，等待 iPhone 靠近自动重连"
+        return "已认主，等待手机靠近自动重连"
     }
 
     @ViewBuilder
@@ -456,7 +456,7 @@ struct SettingsAndCalibrationView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
-                        Text("等待 iPhone 扫描二维码")
+                        Text("等待手机扫描二维码")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(SesameTheme.textPrimary)
 
@@ -1013,7 +1013,7 @@ struct SettingsAndCalibrationView: View {
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(SesameTheme.textPrimary)
                                 Text(coordinator.hasKeychainPassword
-                                     ? "账户 \(NSUserName()) 已加密保存，密码永不发往 iPhone"
+                                     ? "账户 \(NSUserName()) 已加密保存，密码永不发往手机"
                                      : "尚未保存开机密码，密码仅存本机安全存储")
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(SesameTheme.textMuted)
@@ -1121,7 +1121,7 @@ struct SettingsAndCalibrationView: View {
 
     private var connectionDiagDetail: String {
         guard coordinator.config.hasCompanionSecret else { return "请先前往「设备认主」扫码" }
-        return coordinator.isCompanionConnected ? coordinator.boundDeviceShortName : "请检查 iPhone 蓝牙与芝麻 App"
+        return coordinator.isCompanionConnected ? coordinator.boundDeviceShortName : "请检查手机蓝牙与芝麻 App"
     }
 
     private var authDiagStatus: StatusIndicatorValue {
