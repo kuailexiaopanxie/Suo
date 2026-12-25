@@ -117,6 +117,12 @@ public struct ChallengePacket: Equatable {
     }
 }
 
+public enum DeviceMotionState: Equatable, Sendable {
+    case unknown
+    case stationary
+    case moving
+}
+
 public struct ResponseFlags: OptionSet, Equatable {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
@@ -125,6 +131,13 @@ public struct ResponseFlags: OptionSet, Equatable {
     public static let faceIDUnlockApproved = ResponseFlags(rawValue: 1 << 1)
     public static let remoteLockRequested = ResponseFlags(rawValue: 1 << 2)
     public static let pairingConfirm = ResponseFlags(rawValue: 1 << 3)
+    public static let motionKnown = ResponseFlags(rawValue: 1 << 4)
+    public static let deviceStationary = ResponseFlags(rawValue: 1 << 5)
+
+    public var deviceMotionState: DeviceMotionState {
+        guard contains(.motionKnown) else { return .unknown }
+        return contains(.deviceStationary) ? .stationary : .moving
+    }
 }
 
 public struct VerifiedResponse: Equatable {

@@ -183,4 +183,14 @@ class SuoProtocolTest {
         assertFalse(legacy!!.isScreenLocked)
         assertNull(legacy.remoteMacId)
     }
+
+    @Test
+    fun rssiBurstAggregator_rejectsMultipathNullsAndFreakOutliers() {
+        assertEquals(-46, SuoCryptoAuth.aggregateRssiBurst(listOf(-64, -47, -46, -45)))
+        assertEquals(-46, SuoCryptoAuth.aggregateRssiBurst(listOf(-68, -62, -46, -45)))
+        assertEquals(-72, SuoCryptoAuth.aggregateRssiBurst(listOf(-75, -73, -72, -70)))
+        assertEquals(-71, SuoCryptoAuth.aggregateRssiBurst(listOf(-73, -72, -71, -35)))
+        assertEquals(-46, SuoCryptoAuth.aggregateRssiBurst(listOf(-64, -47, -46)))
+        assertNull(SuoCryptoAuth.aggregateRssiBurst(listOf(127, -125)))
+    }
 }

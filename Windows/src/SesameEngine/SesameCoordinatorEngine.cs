@@ -21,6 +21,7 @@ public sealed class SesameCoordinatorEngine : IDisposable
     private ProximityConfig _config;
     private BluetoothHealthReason _bluetoothHealth = BluetoothHealthReason.None;
     private bool _isCompanionConnected;
+    private DeviceMotionState _companionMotionState = DeviceMotionState.Unknown;
     private int? _currentRawRssi;
     private double? _currentFilteredRssi;
     private double? _lastMeasuredFilteredRssi;
@@ -602,15 +603,20 @@ public sealed class SesameCoordinatorEngine : IDisposable
 
         _gattServer.CompanionConnectionChanged += connected =>
         {
-            lock (_lock) _isCompanionConnected = connected;
+            lock (_lock)
+            {
+                _isCompanionConnected = connected;
+                if (!connected) _companionMotionState = DeviceMotionState.Unknown;
+            }
             EvaluateTickNow();
         };
 
-        _gattServer.AuthenticatedHeartbeat += (raw, filtered, history, intervalMs, phoneName, seenAt) =>
+        _gattServer.AuthenticatedHeartbeat += (raw, filtered, history, intervalMs, phoneName, motionState, seenAt) =>
         {
             lock (_lock)
             {
                 _lastSampleIntervalMs = intervalMs;
+                _companionMotionState = motionState;
                 var trimmed = phoneName.Trim();
                 bool isGeneric = string.IsNullOrEmpty(trimmed) || trimmed == "iPhone" || trimmed == "iPhone 伴侣" || trimmed == "手机" || trimmed == "手机伴侣";
                 if (!string.IsNullOrEmpty(trimmed))
@@ -744,7 +750,8 @@ public sealed class SesameCoordinatorEngine : IDisposable
             if (_lastMeasuredFilteredRssi is double baseRssi && _lastPacketAt is DateTimeOffset seen)
             {
                 double silence = (now - seen).TotalSeconds;
-                double grace = _isCompanionConnected ? 2.6 : 1.5;
+                bool inHighFreq = _lastSentHighFreq == true;
+                double grace = !_isCompanionConnected ? 1.5 : (inHighFreq ? 2.2 : 4.5);
                 if (silence > grace)
                 {
                     double decayed = Math.Max(-100.0, baseRssi - (silence - grace) * 5.0);
@@ -755,7 +762,9 @@ public sealed class SesameCoordinatorEngine : IDisposable
 
             bool companionLinkLost = _config.HasCompanionSecret && !_isCompanionConnected;
             bool isBorderlineOrWeak = effectiveRssi is null || effectiveRssi.Value <= _config.UnlockThresholdRssi + 2.0;
-            bool needsHighFreq = locked || isBorderlineOrWeak || _calibrationPhase != CalibrationUiPhase.Idle;
+            bool hasFreshPacket = _lastPacketAt is DateTimeOffset lp && (now - lp).TotalSeconds < Math.Max(12.0, _config.SignalLostTimeoutSeconds * 2.0);
+            bool phoneActivelyMoving = _companionMotionState == DeviceMotionState.Moving && hasFreshPacket;
+            bool needsHighFreq = locked || isBorderlineOrWeak || phoneActivelyMoving || _calibrationPhase != CalibrationUiPhase.Idle;
             SyncRuntimeFlags(needsHighFreq, locked);
 
             action = _fsm.EvaluateTick(

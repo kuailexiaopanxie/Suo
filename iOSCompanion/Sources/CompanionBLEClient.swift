@@ -1,8 +1,86 @@
 import CoreBluetooth
+import CoreMotion
 import Foundation
 import LocalAuthentication
 import SuoCore
 import UIKit
+
+/// Zero-permission 5 Hz hardware accelerometer monitor distinguishing motionless-on-desk vs handheld/walking.
+/// Fail-safe: omits `.motionKnown` whenever iOS suspends updates in background so walking while locked is never treated as stationary.
+@MainActor
+private final class IOSDeviceMotionMonitor {
+    private let motionManager = CMMotionManager()
+    private var running = false
+    private var sampleCount = 0
+    private var lastSampleAt: Date?
+    private var lastMovementAt: Date = .distantPast
+
+    private var gravityInit = false
+    private var gx = 0.0
+    private var gy = 0.0
+    private var gz = 0.0
+
+    func start() {
+        guard !running, motionManager.isAccelerometerAvailable else { return }
+        gravityInit = false
+        sampleCount = 0
+        lastSampleAt = nil
+        lastMovementAt = Date()
+        motionManager.accelerometerUpdateInterval = 0.2
+        running = true
+        motionManager.startAccelerometerUpdates(to: .main) { [weak self] data, error in
+            guard let self, error == nil, let acc = data?.acceleration else { return }
+            self.handleSample(x: acc.x, y: acc.y, z: acc.z)
+        }
+    }
+
+    func stop() {
+        guard running else { return }
+        running = false
+        motionManager.stopAccelerometerUpdates()
+    }
+
+    func currentMotionFlags(now: Date = Date()) -> ResponseFlags {
+        guard running,
+              sampleCount >= 4,
+              let last = lastSampleAt,
+              now.timeIntervalSince(last) <= 3.5 else {
+            return []
+        }
+        if now.timeIntervalSince(lastMovementAt) >= 3.0 {
+            return [.motionKnown, .deviceStationary]
+        }
+        return [.motionKnown]
+    }
+
+    private func handleSample(x: Double, y: Double, z: Double) {
+        guard running else { return }
+        let now = Date()
+        let linearG: Double
+        if !gravityInit {
+            gx = x
+            gy = y
+            gz = z
+            gravityInit = true
+            linearG = 0.0
+        } else {
+            let alpha = 0.85
+            gx = alpha * gx + (1.0 - alpha) * x
+            gy = alpha * gy + (1.0 - alpha) * y
+            gz = alpha * gz + (1.0 - alpha) * z
+            let lx = x - gx
+            let ly = y - gy
+            let lz = z - gz
+            linearG = sqrt(lx * lx + ly * ly + lz * lz)
+        }
+        sampleCount += 1
+        lastSampleAt = now
+        // ~0.038 g (~0.37 m/s^2): motionless desk reads 0.003-0.010 g; picking up/walking reads 0.06-0.40 g
+        if linearG >= 0.038 {
+            lastMovementAt = now
+        }
+    }
+}
 
 struct ComputerLiveState: Equatable {
     var isConnected: Bool = false
@@ -54,6 +132,12 @@ final class CompanionBLEClient: NSObject, ObservableObject {
     private var identityVerifiedByMacId: [String: Bool] = [:]
     private var knownRemoteMacIdByPeripheralUUID: [UUID: String] = [:]
     private var wrongPeripheralsByMacId: [String: Set<UUID>] = [:]
+    private var burstChallengeSeqByMacId: [String: UInt32] = [:]
+    private var burstTargetCountByMacId: [String: Int] = [:]
+    private var burstIntervalNsByMacId: [String: UInt64] = [:]
+    private var burstSamplesByMacId: [String: [Int]] = [:]
+    private var burstTaskByMacId: [String: Task<Void, Never>] = [:]
+    private let motionMonitor = IOSDeviceMotionMonitor()
     private var watchdogTimer: Timer?
 
     override init() {
@@ -361,7 +445,28 @@ final class CompanionBLEClient: NSObject, ObservableObject {
         didProbeSilenceByMacId.removeValue(forKey: macId)
         serviceRediscoverAttemptsByMacId.removeValue(forKey: macId)
         identityVerifiedByMacId.removeValue(forKey: macId)
+        cancelRssiBurst(for: macId)
+        syncMotionMonitorLifecycle()
         updateLiveState(for: macId) { $0.isConnected = false }
+    }
+
+    private func cancelRssiBurst(for macId: String) {
+        burstTaskByMacId.removeValue(forKey: macId)?.cancel()
+        burstSamplesByMacId.removeValue(forKey: macId)
+        burstChallengeSeqByMacId.removeValue(forKey: macId)
+        burstTargetCountByMacId.removeValue(forKey: macId)
+        burstIntervalNsByMacId.removeValue(forKey: macId)
+    }
+
+    private func syncMotionMonitorLifecycle() {
+        let anyActive = peripheralsByMacId.contains { (macId, p) in
+            p.state == .connected && identityVerifiedByMacId[macId] == true
+        }
+        if anyActive {
+            motionMonitor.start()
+        } else {
+            motionMonitor.stop()
+        }
     }
 
     private func requestFreshChallengeOrReplyNow(for macId: String) {
@@ -387,6 +492,7 @@ final class CompanionBLEClient: NSObject, ObservableObject {
         if let queued = pendingFlagsByMacId.removeValue(forKey: macId) {
             flags.formUnion(queued)
         }
+        flags.formUnion(motionMonitor.currentMotionFlags())
 
         let trimmedCustom = customDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let phoneName = trimmedCustom.isEmpty ? UIDevice.current.name : trimmedCustom
@@ -624,6 +730,9 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
             self.lastChallengeReceivedAtByMacId.removeValue(forKey: macId)
             self.didProbeSilenceByMacId.removeValue(forKey: macId)
             self.serviceRediscoverAttemptsByMacId.removeValue(forKey: macId)
+            self.identityVerifiedByMacId.removeValue(forKey: macId)
+            self.cancelRssiBurst(for: macId)
+            self.syncMotionMonitorLifecycle()
 
             if let comp = self.pairedComputers.first(where: { $0.macId == macId }) {
                 self.updateLiveState(for: macId) {
@@ -771,6 +880,7 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
     private func activateVerifiedSession(for macId: String, peripheral: CBPeripheral) {
         guard identityVerifiedByMacId[macId] != true else { return }
         identityVerifiedByMacId[macId] = true
+        syncMotionMonitorLifecycle()
         updateLiveState(for: macId) { $0.isConnected = true }
 
         if var comp = pairedComputers.first(where: { $0.macId == macId }),
@@ -870,21 +980,62 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
                     $0.isConnected = true
                     $0.isLocked = challenge.flags.contains(.macScreenLocked)
                 }
-                // Measure fresh RF RSSI immediately after receiving this over-the-air Challenge packet!
+
+                // Multi-channel burst sampling across AFH frequency-hopped channels:
+                // - Urgent Face ID unlock / remote lock / pairing: 1 instant read
+                // - High-frequency or locked: 3 reads x 40ms
+                // - Seated normal 2.2s cadence: 4 reads x 45ms
+                let queued = self.pendingFlagsByMacId[macId] ?? []
+                let isUrgent = queued.contains(.faceIDUnlockApproved)
+                    || queued.contains(.remoteLockRequested)
+                    || queued.contains(.pairingConfirm)
+                let highFreq = challenge.flags.contains(.highFrequencyMode) || challenge.flags.contains(.macScreenLocked)
+
+                self.cancelRssiBurst(for: macId)
+                self.burstChallengeSeqByMacId[macId] = challenge.sequence
+                self.burstTargetCountByMacId[macId] = isUrgent ? 1 : (highFreq ? 3 : 4)
+                self.burstIntervalNsByMacId[macId] = highFreq ? 40_000_000 : 45_000_000
+                self.burstSamplesByMacId[macId] = []
                 peripheral.readRSSI()
             }
         }
     }
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
-        guard error == nil else { return }
         let value = RSSI.intValue
+        let hasError = (error != nil)
         Task { @MainActor in
-            guard let macId = self.macIdByPeripheralUUID[peripheral.identifier],
-                  RSSIFilter.isValidRSSI(value, allowPositiveCloseRange: true) else {
-                return
+            guard let macId = self.macIdByPeripheralUUID[peripheral.identifier] else { return }
+            if !hasError && RSSIFilter.isValidRSSI(value, allowPositiveCloseRange: true) {
+                self.burstSamplesByMacId[macId, default: []].append(value)
             }
-            self.sendSignedResponse(for: macId, usingRSSI: value)
+
+            let expectedSeq = self.burstChallengeSeqByMacId[macId]
+            let targetCount = self.burstTargetCountByMacId[macId] ?? 1
+            let samples = self.burstSamplesByMacId[macId] ?? []
+            let sameChallenge = (expectedSeq != nil && self.latestChallenges[macId]?.sequence == expectedSeq)
+
+            if !hasError && sameChallenge && samples.count < targetCount && peripheral.state == .connected {
+                let delayNs = self.burstIntervalNsByMacId[macId] ?? 45_000_000
+                self.burstTaskByMacId[macId]?.cancel()
+                self.burstTaskByMacId[macId] = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    guard !Task.isCancelled,
+                          let self,
+                          self.burstChallengeSeqByMacId[macId] == expectedSeq,
+                          self.peripheralsByMacId[macId]?.identifier == peripheral.identifier,
+                          peripheral.state == .connected else {
+                        return
+                    }
+                    peripheral.readRSSI()
+                }
+            } else {
+                let aggregated = RSSIFilter.aggregateBurst(samples, allowPositiveCloseRange: true)
+                self.cancelRssiBurst(for: macId)
+                if let rssi = aggregated {
+                    self.sendSignedResponse(for: macId, usingRSSI: rssi)
+                }
+            }
         }
     }
 }

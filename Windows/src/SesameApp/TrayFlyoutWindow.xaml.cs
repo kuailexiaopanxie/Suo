@@ -100,12 +100,12 @@ public partial class TrayFlyoutWindow : Window
 
         bool fresh = SesameBackendClient.HasFreshVerifiedResponse(s);
         DistanceText.Text = fresh
-            ? SesameBackendClient.ReferenceDistanceText(s.CurrentFilteredRssi, s.Config.CalibratedNearRssi)
+            ? SesameBackendClient.ReferenceDistanceText(s.CurrentFilteredRssi, s.Config.CalibratedNearRssi, s.Config.CalibratedFarRssi)
             : "-- m";
         DistanceText.Foreground = (WpfBrush)FindResource(fresh ? "TextPrimaryBrush" : "TextMutedBrush");
 
-        LockThresholdText.Text = $"关门 {SesameBackendClient.ReferenceDistanceText(s.Config.LockThresholdRssi, s.Config.CalibratedNearRssi)}";
-        UnlockThresholdText.Text = $"开门 {SesameBackendClient.ReferenceDistanceText(s.Config.UnlockThresholdRssi, s.Config.CalibratedNearRssi)}";
+        LockThresholdText.Text = $"关门 {SesameBackendClient.ReferenceDistanceText(s.Config.LockThresholdRssi, s.Config.CalibratedNearRssi, s.Config.CalibratedFarRssi)}";
+        UnlockThresholdText.Text = $"开门 {SesameBackendClient.ReferenceDistanceText(s.Config.UnlockThresholdRssi, s.Config.CalibratedNearRssi, s.Config.CalibratedFarRssi)}";
 
         UpdateTrackLayout(s, fresh);
 

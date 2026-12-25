@@ -52,9 +52,10 @@ public sealed record CompanionDiagnosticSnapshot
     public string? LastCommunicationError { get; init; }
     public DateTimeOffset? LastCommunicationErrorAt { get; init; }
     public int RssiWindowCapacity { get; init; } = 3;
-    public double RssiWindowMaxAge { get; init; } = 2.5;
+    public double RssiWindowMaxAge { get; init; } = 6.5;
     public int RssiActiveWindowCount { get; init; }
     public double? RecentSpreadDb { get; init; }
+    public DeviceMotionState PhoneMotionState { get; init; } = DeviceMotionState.Unknown;
     public bool IsRunningInSystemService { get; init; }
     public bool IsCredentialProviderRegistered { get; init; }
     public int ConnectedCredProviderCount { get; init; }

@@ -121,6 +121,7 @@ public final class AppCoordinator: ObservableObject {
     @Published public private(set) var rssiSamples: [RSSISample] = []
 
     @Published public private(set) var isCompanionConnected: Bool = false
+    @Published public private(set) var companionMotionState: DeviceMotionState = .unknown
     @Published public private(set) var lastSampleIntervalMs: Int = 0
     @Published public private(set) var activeMeetingAppName: String?
     @Published public private(set) var diagnostics = CompanionDiagnosticSnapshot()
@@ -455,7 +456,11 @@ public final class AppCoordinator: ObservableObject {
 
     public func referenceDistanceText(for rssi: Double?) -> String {
         guard let rssi else { return "-- m" }
-        let meters = RSSIFilter.referenceMeters(forRSSI: rssi, nearAnchor: config.calibratedNearRSSI)
+        let meters = RSSIFilter.referenceMeters(
+            forRSSI: rssi,
+            nearAnchor: config.calibratedNearRSSI,
+            farAnchor: config.calibratedFarRSSI
+        )
         return String(format: "约 %.1f m", meters)
     }
 
@@ -532,6 +537,7 @@ public final class AppCoordinator: ObservableObject {
         config.companionPeerName = ""
         config.companionCustomName = ""
         isCompanionConnected = false
+        companionMotionState = .unknown
         currentRawRSSI = nil
         currentFilteredRSSI = nil
         lastMeasuredFilteredRSSI = nil
@@ -798,6 +804,9 @@ public final class AppCoordinator: ObservableObject {
                 if self.isCompanionConnected != connected {
                     self.isCompanionConnected = connected
                 }
+                if !connected && self.companionMotionState != .unknown {
+                    self.companionMotionState = .unknown
+                }
                 self.logEvent(connected ? "芝麻已连接" : "芝麻连接断开")
                 self.evaluateTickNow()
             }
@@ -810,10 +819,11 @@ public final class AppCoordinator: ObservableObject {
             }
         }
 
-        companionServer.onAuthenticatedHeartbeat = { [weak self] raw, filtered, history, intervalMs, phoneName, seenAt in
+        companionServer.onAuthenticatedHeartbeat = { [weak self] raw, filtered, history, intervalMs, phoneName, motionState, seenAt in
             Task { @MainActor in
                 guard let self else { return }
                 if self.lastSampleIntervalMs != intervalMs { self.lastSampleIntervalMs = intervalMs }
+                if self.companionMotionState != motionState { self.companionMotionState = motionState }
                 let trimmedPhone = phoneName.trimmingCharacters(in: .whitespacesAndNewlines)
                 let isGeneric = trimmedPhone.isEmpty || trimmedPhone == "iPhone" || trimmedPhone == "iPhone 伴侣" || trimmedPhone == "已绑定 iPhone" || trimmedPhone == "手机" || trimmedPhone == "手机伴侣"
                 if !trimmedPhone.isEmpty {
@@ -1020,7 +1030,8 @@ public final class AppCoordinator: ObservableObject {
         var effectiveRSSI = lastMeasuredFilteredRSSI
         if let base = lastMeasuredFilteredRSSI, let seen = lastPacketAt {
             let silence = now.timeIntervalSince(seen)
-            let graceStart: TimeInterval = isCompanionConnected ? 2.6 : 1.5
+            let inHighFreq = (lastSentHighFreqFlag == true)
+            let graceStart: TimeInterval = !isCompanionConnected ? 1.5 : (inHighFreq ? 2.2 : 4.5)
             if silence > graceStart {
                 let decayed = max(-100.0, base - (silence - graceStart) * 5.0)
                 effectiveRSSI = decayed
@@ -1032,7 +1043,8 @@ public final class AppCoordinator: ObservableObject {
 
         let companionLinkLost = config.hasCompanionSecret && !isCompanionConnected
         let isBorderlineOrWeak = effectiveRSSI.map { $0 <= config.unlockThresholdRSSI + 2.0 } ?? true
-        let needsHighFreq = locked || isBorderlineOrWeak || (calibrationPhase != .idle)
+        let phoneActivelyMoving = (companionMotionState == .moving && hasFreshVerifiedResponse)
+        let needsHighFreq = locked || isBorderlineOrWeak || phoneActivelyMoving || (calibrationPhase != .idle)
         syncCompanionRuntimeFlags(highFrequency: needsHighFreq, isScreenLocked: locked)
 
         let action = stateMachine.evaluateTick(

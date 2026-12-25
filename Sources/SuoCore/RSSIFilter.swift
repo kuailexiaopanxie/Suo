@@ -25,9 +25,9 @@ public final class RSSIFilter {
 
     public init(
         medianWindowSize: Int = 3,
-        windowMaxAgeSeconds: TimeInterval = 2.2,
-        processNoiseQ: Double = 0.65,
-        measurementNoiseR: Double = 2.6,
+        windowMaxAgeSeconds: TimeInterval = 6.5,
+        processNoiseQ: Double = 0.55,
+        measurementNoiseR: Double = 2.8,
         maxSamplesHistory: Int = 60
     ) {
         self.medianWindowSize = max(1, medianWindowSize)
@@ -53,13 +53,53 @@ public final class RSSIFilter {
         return maxV - minV
     }
 
-    /// Smooth UI-only reference distance in meters anchored to the user's calibrated desk RSSI,
-    /// aligning seamlessly with the three distance presets (`near` ≈ 1.0 m, `medium` ≈ 3.0 m, `far` ≈ 5.0 m).
-    public static func referenceMeters(forRSSI rssi: Double, nearAnchor: Double) -> Double {
-        let drop = nearAnchor - rssi
-        if drop <= 0 {
-            return max(0.2, (0.4 + drop * 0.02))
+    /// Aggregates a multi-channel RSSI burst (3-4 rapid reads across frequency-hopped BLE channels)
+    /// using an asymmetric upper-envelope estimator that rejects deep destructive multipath nulls
+    /// while also protecting against an isolated positive outlier.
+    public static func aggregateBurst(_ samples: [Int], allowPositiveCloseRange: Bool = true) -> Int? {
+        let valid = samples
+            .filter { isValidRssiSample($0, allowPositiveCloseRange: allowPositiveCloseRange) }
+            .sorted()
+        guard !valid.isEmpty else { return nil }
+        switch valid.count {
+        case 1:
+            return valid[0]
+        case 2:
+            return valid[1]
+        case 3:
+            if valid[2] - valid[1] > 8 {
+                return valid[1]
+            }
+            return Int(floor(Double(valid[1] + valid[2]) / 2.0 + 0.5))
+        default:
+            // 2nd-highest (75th percentile): rejects up to 2 simultaneous deep-faded channels and 1 freak spike
+            return valid[valid.count - 2]
         }
+    }
+
+    private static func isValidRssiSample(_ rssi: Int, allowPositiveCloseRange: Bool) -> Bool {
+        isValidRSSI(rssi, allowPositiveCloseRange: allowPositiveCloseRange)
+    }
+
+    /// Smooth UI-only reference distance in meters anchored to the user's calibrated desk RSSI,
+    /// optionally scaled by the user's real-world far calibration point to fit actual room & antenna path-loss slope.
+    public static func referenceMeters(
+        forRSSI rssi: Double,
+        nearAnchor: Double,
+        farAnchor: Double? = nil
+    ) -> Double {
+        let rawDrop = nearAnchor - rssi
+        if rawDrop <= 0 {
+            return max(0.2, (0.4 + rawDrop * 0.02))
+        }
+        let roomScale: Double
+        if let farAnchor {
+            let farSpan = max(10.0, min(36.0, nearAnchor - farAnchor))
+            roomScale = farSpan / 18.0
+        } else {
+            roomScale = 1.0
+        }
+        let drop = rawDrop / roomScale
         let anchors: [(drop: Double, meters: Double)] = [
             (0.0, 0.4),
             (11.0, 1.0),
@@ -121,7 +161,12 @@ public final class RSSIFilter {
     }
 
     @discardableResult
-    public func process(rawRSSI: Int, allowPositiveCloseRange: Bool = false, timestamp: Date = Date()) -> Double? {
+    public func process(
+        rawRSSI: Int,
+        allowPositiveCloseRange: Bool = false,
+        motionState: DeviceMotionState = .unknown,
+        timestamp: Date = Date()
+    ) -> Double? {
         guard Self.isValidRSSI(rawRSSI, allowPositiveCloseRange: allowPositiveCloseRange) else {
             return estimateX
         }
@@ -129,11 +174,28 @@ public final class RSSIFilter {
         let normalizedRaw = rawRSSI >= 0 ? -25 : rawRSSI
         let value = Double(normalizedRaw)
 
-        // Drop stale samples older than windowMaxAgeSeconds so old desk readings never lag fresh movement
-        rawWindow.removeAll { timestamp.timeIntervalSince($0.timestamp) > windowMaxAgeSeconds }
+        // Motion-adaptive window sizing:
+        // - stationary: wider 5-sample / 12s median window absorbs multipath & hand shadowing while motionless
+        // - moving: tight 3-sample / 2.2s window flushes old desk samples immediately upon walking away
+        // - unknown (legacy / paused IMU): balanced 3-sample / 6.5s window
+        let activeMaxAge: TimeInterval
+        let activeMaxCount: Int
+        switch motionState {
+        case .stationary:
+            activeMaxAge = max(12.0, windowMaxAgeSeconds)
+            activeMaxCount = max(5, medianWindowSize)
+        case .moving:
+            activeMaxAge = min(2.2, windowMaxAgeSeconds)
+            activeMaxCount = medianWindowSize
+        case .unknown:
+            activeMaxAge = windowMaxAgeSeconds
+            activeMaxCount = medianWindowSize
+        }
+
+        rawWindow.removeAll { timestamp.timeIntervalSince($0.timestamp) > activeMaxAge }
         rawWindow.append(TimedSample(timestamp: timestamp, value: value))
-        if rawWindow.count > medianWindowSize {
-            rawWindow.removeFirst(rawWindow.count - medianWindowSize)
+        if rawWindow.count > activeMaxCount {
+            rawWindow.removeFirst(rawWindow.count - activeMaxCount)
         }
 
         let medianValue = Self.median(of: rawWindow.map(\.value))
@@ -141,19 +203,29 @@ public final class RSSIFilter {
         let filtered: Double
         if let prevX = estimateX {
             let innovation = medianValue - prevX
-            let isConsistentTrend = (innovation * lastInnovation > 0) && abs(innovation) >= 5.0
-            let isLargeStep = abs(innovation) >= 8.5
+            let isConsistentTrend = (innovation * lastInnovation > 0) && abs(innovation) >= 4.5
+            let isConfirmedLargeStep = (rawWindow.count >= medianWindowSize) && abs(innovation) >= 9.5
 
-            // Boost process noise during active walking / approaching maneuver for sub-second response
             let effectiveQ: Double
-            if isLargeStep || isConsistentTrend {
-                effectiveQ = max(6.5, processNoiseQ * 10.0)
-            } else {
-                effectiveQ = processNoiseQ
+            let effectiveR: Double
+            switch motionState {
+            case .stationary:
+                // Phone is physically motionless on desk: heavily damp RF fades without freezing convergence
+                effectiveQ = 0.08
+                effectiveR = 6.0
+            case .moving:
+                // Phone picked up / walking: aggressive responsiveness for instant lock & unlock
+                effectiveQ = (isConfirmedLargeStep || isConsistentTrend) ? 8.5 : max(2.4, processNoiseQ * 4.0)
+                effectiveR = 1.6
+            case .unknown:
+                effectiveQ = (isConfirmedLargeStep || isConsistentTrend)
+                    ? max(6.5, processNoiseQ * 10.0)
+                    : processNoiseQ
+                effectiveR = measurementNoiseR
             }
 
             let predictedP = errorCovarianceP + effectiveQ
-            let kalmanGain = predictedP / (predictedP + measurementNoiseR)
+            let kalmanGain = predictedP / (predictedP + effectiveR)
             let updatedX = prevX + kalmanGain * innovation
             errorCovarianceP = (1.0 - kalmanGain) * predictedP
             estimateX = updatedX

@@ -172,6 +172,13 @@ public sealed class ChallengePacket : IEquatable<ChallengePacket>
     public override int GetHashCode() => HashCode.Combine(Version, Flags, Sequence);
 }
 
+public enum DeviceMotionState
+{
+    Unknown,
+    Stationary,
+    Moving
+}
+
 [Flags]
 public enum ResponseFlags : byte
 {
@@ -179,7 +186,20 @@ public enum ResponseFlags : byte
     Heartbeat = 1 << 0,
     FaceIdUnlockApproved = 1 << 1,
     RemoteLockRequested = 1 << 2,
-    PairingConfirm = 1 << 3
+    PairingConfirm = 1 << 3,
+    MotionKnown = 1 << 4,
+    DeviceStationary = 1 << 5
+}
+
+public static class ResponseFlagsExtensions
+{
+    public static DeviceMotionState GetDeviceMotionState(this ResponseFlags flags)
+    {
+        if (!flags.HasFlag(ResponseFlags.MotionKnown)) return DeviceMotionState.Unknown;
+        return flags.HasFlag(ResponseFlags.DeviceStationary)
+            ? DeviceMotionState.Stationary
+            : DeviceMotionState.Moving;
+    }
 }
 
 public sealed record VerifiedResponse(

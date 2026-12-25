@@ -17,9 +17,9 @@ public sealed class WindowsBluetoothGattServer : IDisposable
     private readonly object _gate = new();
     private readonly RssiFilter _rssiFilter = new(
         medianWindowSize: 3,
-        windowMaxAgeSeconds: 2.5,
-        processNoiseQ: 0.85,
-        measurementNoiseR: 2.2);
+        windowMaxAgeSeconds: 6.5,
+        processNoiseQ: 0.55,
+        measurementNoiseR: 2.8);
 
     private GattServiceProvider? _serviceProvider;
     private GattLocalCharacteristic? _challengeChar;
@@ -62,12 +62,13 @@ public sealed class WindowsBluetoothGattServer : IDisposable
     private DateTimeOffset? _lastAuthFailureAt;
     private string? _lastCommunicationError;
     private DateTimeOffset? _lastCommunicationErrorAt;
+    private DeviceMotionState _lastPhoneMotionState = DeviceMotionState.Unknown;
 
     public event Action<BluetoothHealthReason>? BluetoothHealthChanged;
     public event Action<PairingUiPhase, string, DateTimeOffset?, string>? PairingStateChanged;
     public event Action<string, byte[]>? PairingCompleted;
     public event Action<bool>? CompanionConnectionChanged;
-    public event Action<int, double, IReadOnlyList<RssiSample>, int, string, DateTimeOffset>? AuthenticatedHeartbeat;
+    public event Action<int, double, IReadOnlyList<RssiSample>, int, string, DeviceMotionState, DateTimeOffset>? AuthenticatedHeartbeat;
     public event Action<double, string>? FaceIdUnlockRequested;
     public event Action<string>? RemoteLockRequested;
     public event Action<CompanionDiagnosticSnapshot>? DiagnosticsUpdated;
@@ -327,6 +328,7 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         {
             _awaitingResponseSinceLastChallenge = false;
             _consecutiveTimeouts = 0;
+            _lastPhoneMotionState = DeviceMotionState.Unknown;
         }
         else
         {
@@ -933,6 +935,7 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         double? filtered;
         IReadOnlyList<RssiSample> history;
         string phoneLabel = string.IsNullOrWhiteSpace(verified.PhoneName) ? "手机" : verified.PhoneName;
+        var motionState = verified.Flags.GetDeviceMotionState();
 
         lock (_gate)
         {
@@ -941,6 +944,7 @@ public sealed class WindowsBluetoothGattServer : IDisposable
                 intervalMs = Math.Clamp((int)(now - prev).TotalMilliseconds, 50, 10_000);
             }
             _lastVerifiedResponseAt = now;
+            _lastPhoneMotionState = motionState;
 
             if (verified.Flags.HasFlag(ResponseFlags.RemoteLockRequested))
             {
@@ -949,13 +953,13 @@ public sealed class WindowsBluetoothGattServer : IDisposable
                 return;
             }
 
-            filtered = _rssiFilter.Process(verified.Rssi, allowPositiveCloseRange: true, timestamp: now);
+            filtered = _rssiFilter.Process(verified.Rssi, allowPositiveCloseRange: true, timestamp: now, motionState: motionState);
             history = _rssiFilter.Samples;
         }
 
         if (filtered is double f)
         {
-            AuthenticatedHeartbeat?.Invoke(verified.Rssi, f, history, intervalMs, phoneLabel, now);
+            AuthenticatedHeartbeat?.Invoke(verified.Rssi, f, history, intervalMs, phoneLabel, motionState, now);
             if (verified.Flags.HasFlag(ResponseFlags.FaceIdUnlockApproved))
             {
                 FaceIdUnlockRequested?.Invoke(f, phoneLabel);
@@ -992,6 +996,7 @@ public sealed class WindowsBluetoothGattServer : IDisposable
                 RssiWindowMaxAge = _rssiFilter.WindowMaxAgeSeconds,
                 RssiActiveWindowCount = _rssiFilter.ActiveWindowCount,
                 RecentSpreadDb = _rssiFilter.RecentSpreadDb,
+                PhoneMotionState = _lastPhoneMotionState,
                 IsRunningInSystemService = IsRunningInSystemService,
                 IsCredentialProviderRegistered = IsCredentialProviderRegistered
             };

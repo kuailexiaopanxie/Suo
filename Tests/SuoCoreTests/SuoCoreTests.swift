@@ -327,4 +327,61 @@ struct SuoCoreTests {
         #expect(legacy?.isScreenLocked == false)
         #expect(legacy?.macID == nil)
     }
+
+    @Test("Seated 2.3s cadence rejects single multipath glitch without slowing 0.75s walking detection")
+    func seatedCadenceSpikeRejectionAndFastWalkingTracking() {
+        let filter = RSSIFilter()
+        let t0 = Date(timeIntervalSince1970: 80_000)
+
+        // Seated at desk (~2.3s heartbeat): single -18 dB multipath dip must NOT jump displayed distance
+        _ = filter.process(rawRSSI: -46, timestamp: t0)
+        _ = filter.process(rawRSSI: -47, timestamp: t0.addingTimeInterval(2.3))
+        let duringDip = filter.process(rawRSSI: -64, timestamp: t0.addingTimeInterval(4.7))!
+        #expect(filter.activeWindowCount == 3)
+        #expect(duringDip > -49.0)
+        #expect(RSSIFilter.referenceMeters(forRSSI: duringDip, nearAnchor: -46.0) < 0.6)
+
+        let recovered = filter.process(rawRSSI: -45, timestamp: t0.addingTimeInterval(7.0))!
+        #expect(recovered > -49.0)
+
+        // Walking away (0.75s high-frequency cadence): genuine sustained drop still tracks rapidly
+        _ = filter.process(rawRSSI: -65, timestamp: t0.addingTimeInterval(7.75))
+        _ = filter.process(rawRSSI: -72, timestamp: t0.addingTimeInterval(8.50))
+        let walked = filter.process(rawRSSI: -76, timestamp: t0.addingTimeInterval(9.25))!
+        #expect(walked <= -68.0)
+    }
+
+    @Test("Multi-channel upper-envelope burst rejects deep fades and IMU motion fusion separates stationary vs moving")
+    func multiChannelBurstAndImuMotionFusion() {
+        // 1. Asymmetric upper-envelope burst aggregation: rejects 1-2 deep multipath nulls & 1 freak high spike
+        #expect(RSSIFilter.aggregateBurst([-64, -47, -46, -45]) == -46)
+        #expect(RSSIFilter.aggregateBurst([-68, -62, -46, -45]) == -46)
+        #expect(RSSIFilter.aggregateBurst([-75, -73, -72, -70]) == -72)
+        #expect(RSSIFilter.aggregateBurst([-73, -72, -71, -35]) == -71)
+        #expect(RSSIFilter.aggregateBurst([-64, -47, -46]) == -46)
+
+        // 2. ResponseFlags IMU motion decoding (100% backward compatible when bit 4 is 0)
+        #expect(ResponseFlags.heartbeat.deviceMotionState == .unknown)
+        #expect(ResponseFlags([.heartbeat, .motionKnown, .deviceStationary]).deviceMotionState == .stationary)
+        #expect(ResponseFlags([.heartbeat, .motionKnown]).deviceMotionState == .moving)
+
+        // 3. IMU stationary mode heavily damps even multi-packet hand shadowing, while moving mode responds immediately
+        let filter = RSSIFilter()
+        let t0 = Date(timeIntervalSince1970: 90_000)
+        _ = filter.process(rawRSSI: -46, motionState: .stationary, timestamp: t0)
+        _ = filter.process(rawRSSI: -46, motionState: .stationary, timestamp: t0.addingTimeInterval(2.2))
+        _ = filter.process(rawRSSI: -62, motionState: .stationary, timestamp: t0.addingTimeInterval(4.4))
+        let stillAfterShadow = filter.process(rawRSSI: -64, motionState: .stationary, timestamp: t0.addingTimeInterval(6.6))!
+        #expect(stillAfterShadow > -49.0)
+
+        // User picks up phone and walks away (motionState == .moving) -> fast flush & tracking
+        _ = filter.process(rawRSSI: -64, motionState: .moving, timestamp: t0.addingTimeInterval(7.35))
+        _ = filter.process(rawRSSI: -72, motionState: .moving, timestamp: t0.addingTimeInterval(8.10))
+        let walkedMoving = filter.process(rawRSSI: -76, motionState: .moving, timestamp: t0.addingTimeInterval(8.85))!
+        #expect(walkedMoving <= -70.0)
+
+        // 4. Two-point calibrated room path-loss slope scales distance accurately
+        #expect(abs(RSSIFilter.referenceMeters(forRSSI: -74.0, nearAnchor: -44.0, farAnchor: -74.0) - 3.0) < 0.05)
+        #expect(abs(RSSIFilter.referenceMeters(forRSSI: -64.0, nearAnchor: -52.0, farAnchor: -64.0) - 3.0) < 0.05)
+    }
 }

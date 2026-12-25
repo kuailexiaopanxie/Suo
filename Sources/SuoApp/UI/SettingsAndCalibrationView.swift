@@ -1270,11 +1270,19 @@ struct SettingsAndCalibrationView: View {
             return "\(rawStr) / \(filtStr)"
         }()
 
+        let motionTag: String = {
+            switch diag.phoneMotionState {
+            case .stationary: return " · IMU 静止"
+            case .moving: return " · IMU 移动中"
+            case .unknown: return ""
+            }
+        }()
         let windowDesc = String(
-            format: "%d 点中值 / %.1fs（当前 %d 样本）",
+            format: "%d 点中值 / %.1fs（%d 样本%@）",
             diag.rssiWindowCapacity,
             diag.rssiWindowMaxAge,
-            diag.rssiActiveWindowCount
+            diag.rssiActiveWindowCount,
+            motionTag
         )
 
         let thresholdDesc = String(

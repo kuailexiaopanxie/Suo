@@ -88,6 +88,8 @@ object ResponseFlags {
     const val BIOMETRIC_UNLOCK_APPROVED: Int = 1 shl 1
     const val REMOTE_LOCK_REQUESTED: Int = 1 shl 2
     const val PAIRING_CONFIRM: Int = 1 shl 3
+    const val MOTION_KNOWN: Int = 1 shl 4
+    const val DEVICE_STATIONARY: Int = 1 shl 5
 }
 
 data class ChallengePacket(
@@ -106,6 +108,7 @@ data class ChallengePacket(
     }
 
     val isScreenLocked: Boolean get() = (flags and ChallengeFlags.SCREEN_LOCKED) != 0
+    val isHighFrequency: Boolean get() = (flags and ChallengeFlags.HIGH_FREQUENCY_MODE) != 0
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -157,6 +160,22 @@ object SuoCryptoAuth {
 
     fun isValidRssi(rssi: Int): Boolean {
         return rssi != 127 && rssi >= -115 && rssi <= 20
+    }
+
+    /**
+     * Asymmetric upper-envelope aggregator for 3-4 rapid BLE readRemoteRssi() bursts across
+     * frequency-hopped channels. Rejects deep destructive multipath nulls (-15..-25 dB) as well
+     * as isolated positive outliers.
+     */
+    fun aggregateRssiBurst(samples: List<Int>): Int? {
+        val valid = samples.filter { isValidRssi(it) }.sorted()
+        if (valid.isEmpty()) return null
+        return when (valid.size) {
+            1 -> valid[0]
+            2 -> valid[1]
+            3 -> if (valid[2] - valid[1] > 8) valid[1] else Math.round((valid[1] + valid[2]) / 2.0f)
+            else -> valid[valid.size - 2]
+        }
     }
 
     /** Truncates a UTF-8 phone display name cleanly on character boundaries to <= 32 UTF-8 bytes. */

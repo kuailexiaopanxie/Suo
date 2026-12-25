@@ -21,9 +21,10 @@ public struct CompanionDiagnosticSnapshot: Equatable {
     public var lastCommunicationError: String?
     public var lastCommunicationErrorAt: Date?
     public var rssiWindowCapacity: Int = 3
-    public var rssiWindowMaxAge: TimeInterval = 2.5
+    public var rssiWindowMaxAge: TimeInterval = 6.5
     public var rssiActiveWindowCount: Int = 0
     public var recentSpreadDB: Double?
+    public var phoneMotionState: DeviceMotionState = .unknown
 
     public init() {}
 }
@@ -71,12 +72,13 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
     private var lastAuthFailureAt: Date?
     private var lastCommunicationError: String?
     private var lastCommunicationErrorAt: Date?
+    private var lastPhoneMotionState: DeviceMotionState = .unknown
 
     private let rssiFilter = RSSIFilter(
         medianWindowSize: 3,
-        windowMaxAgeSeconds: 2.5,
-        processNoiseQ: 0.85,
-        measurementNoiseR: 2.2
+        windowMaxAgeSeconds: 6.5,
+        processNoiseQ: 0.55,
+        measurementNoiseR: 2.8
     )
 
     // Callbacks (delivered on MainActor/main queue)
@@ -84,7 +86,7 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
     public var onPairingStateChange: ((BLEPairingState) -> Void)?
     public var onPairingCompleted: ((String, Data) -> Void)?
     public var onCompanionConnectionChanged: ((Bool) -> Void)?
-    public var onAuthenticatedHeartbeat: ((Int, Double, [RSSISample], Int, String, Date) -> Void)?
+    public var onAuthenticatedHeartbeat: ((Int, Double, [RSSISample], Int, String, DeviceMotionState, Date) -> Void)?
     public var onFaceIDUnlockRequested: ((Double, String) -> Void)?
     public var onRemoteLockRequested: ((String) -> Void)?
     public var onDiagnosticsUpdated: ((CompanionDiagnosticSnapshot) -> Void)?
@@ -245,6 +247,7 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
             if !connected {
                 awaitingResponseSinceLastChallenge = false
                 consecutiveChallengeTimeouts = 0
+                lastPhoneMotionState = .unknown
             }
             DispatchQueue.main.async { [weak self] in
                 self?.onCompanionConnectionChanged?(connected)
@@ -290,6 +293,7 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
         snap.rssiWindowMaxAge = rssiFilter.windowMaxAge
         snap.rssiActiveWindowCount = rssiFilter.activeWindowCount
         snap.recentSpreadDB = rssiFilter.recentSpreadDB
+        snap.phoneMotionState = lastPhoneMotionState
 
         DispatchQueue.main.async { [weak self] in
             self?.onDiagnosticsUpdated?(snap)
@@ -678,6 +682,8 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
         lastVerifiedResponseAt = now
 
         let phoneLabel = verified.phoneName.isEmpty ? "手机伴侣" : verified.phoneName
+        let motionState = verified.flags.deviceMotionState
+        lastPhoneMotionState = motionState
 
         if verified.flags.contains(.remoteLockRequested) {
             DispatchQueue.main.async { [weak self] in
@@ -687,13 +693,18 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
             return
         }
 
-        guard let filtered = rssiFilter.process(rawRSSI: verified.rssi, allowPositiveCloseRange: true, timestamp: now) else {
+        guard let filtered = rssiFilter.process(
+            rawRSSI: verified.rssi,
+            allowPositiveCloseRange: true,
+            motionState: motionState,
+            timestamp: now
+        ) else {
             return
         }
         let history = rssiFilter.samples
 
         DispatchQueue.main.async { [weak self] in
-            self?.onAuthenticatedHeartbeat?(verified.rssi, filtered, history, intervalMs, phoneLabel, now)
+            self?.onAuthenticatedHeartbeat?(verified.rssi, filtered, history, intervalMs, phoneLabel, motionState, now)
         }
         emitDiagnostics()
 

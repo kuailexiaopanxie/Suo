@@ -254,4 +254,51 @@ public sealed class SesameCoreTests
         Assert.False(parsedLegacy!.Value.IsScreenLocked);
         Assert.Null(parsedLegacy.Value.DeviceId);
     }
+
+    [Fact]
+    public void RssiFilter_SeatedCadenceRejectsSingleDipAndStillTracksWalkingFast()
+    {
+        var filter = new RssiFilter();
+        var t0 = DateTimeOffset.FromUnixTimeSeconds(80_000);
+
+        filter.Process(-46, timestamp: t0);
+        filter.Process(-47, timestamp: t0.AddSeconds(2.3));
+        var duringDip = filter.Process(-64, timestamp: t0.AddSeconds(4.7));
+        Assert.Equal(3, filter.ActiveWindowCount);
+        Assert.NotNull(duringDip);
+        Assert.True(duringDip > -49.0);
+        Assert.True(RssiFilter.ReferenceMeters(duringDip!.Value, -46.0) < 0.6);
+
+        var recovered = filter.Process(-45, timestamp: t0.AddSeconds(7.0));
+        Assert.True(recovered > -49.0);
+
+        filter.Process(-65, timestamp: t0.AddSeconds(7.75));
+        filter.Process(-72, timestamp: t0.AddSeconds(8.50));
+        var walked = filter.Process(-76, timestamp: t0.AddSeconds(9.25));
+        Assert.True(walked <= -68.0);
+    }
+
+    [Fact]
+    public void ImuMotionFusionAndTwoPointDistanceFit_DampStationaryShadowAndRespondFastWhenMoving()
+    {
+        Assert.Equal(DeviceMotionState.Unknown, ResponseFlags.Heartbeat.GetDeviceMotionState());
+        Assert.Equal(DeviceMotionState.Stationary, (ResponseFlags.Heartbeat | ResponseFlags.MotionKnown | ResponseFlags.DeviceStationary).GetDeviceMotionState());
+        Assert.Equal(DeviceMotionState.Moving, (ResponseFlags.Heartbeat | ResponseFlags.MotionKnown).GetDeviceMotionState());
+
+        var filter = new RssiFilter();
+        var t0 = DateTimeOffset.FromUnixTimeSeconds(90_000);
+        filter.Process(-46, timestamp: t0, motionState: DeviceMotionState.Stationary);
+        filter.Process(-46, timestamp: t0.AddSeconds(2.2), motionState: DeviceMotionState.Stationary);
+        filter.Process(-62, timestamp: t0.AddSeconds(4.4), motionState: DeviceMotionState.Stationary);
+        var stillAfterShadow = filter.Process(-64, timestamp: t0.AddSeconds(6.6), motionState: DeviceMotionState.Stationary);
+        Assert.True(stillAfterShadow > -49.0);
+
+        filter.Process(-64, timestamp: t0.AddSeconds(7.35), motionState: DeviceMotionState.Moving);
+        filter.Process(-72, timestamp: t0.AddSeconds(8.10), motionState: DeviceMotionState.Moving);
+        var walkedMoving = filter.Process(-76, timestamp: t0.AddSeconds(8.85), motionState: DeviceMotionState.Moving);
+        Assert.True(walkedMoving <= -70.0);
+
+        Assert.InRange(RssiFilter.ReferenceMeters(-74.0, -44.0, -74.0), 2.95, 3.05);
+        Assert.InRange(RssiFilter.ReferenceMeters(-64.0, -52.0, -64.0), 2.95, 3.05);
+    }
 }

@@ -140,7 +140,7 @@ public partial class SettingsWindow : Window
                 : SesameBackendClient.HasActiveCredentialMismatch(s)
                     ? "身份验证失败，请点击「重新生成暗号」重新扫码"
                     : fresh
-                        ? $"已认主手机，设备身份验证正常 · {SesameBackendClient.ReferenceDistanceText(s.CurrentFilteredRssi, s.Config.CalibratedNearRssi)}"
+                        ? $"已认主手机，设备身份验证正常 · {SesameBackendClient.ReferenceDistanceText(s.CurrentFilteredRssi, s.Config.CalibratedNearRssi, s.Config.CalibratedFarRssi)}"
                         : s.IsCompanionConnected ? "芝麻已连接，正在完成身份验证..." : "已认主，等待手机靠近自动重连";
 
             if (s.PairingPhase == PairingUiPhase.WaitingForQrScan && !string.IsNullOrEmpty(s.PairingQrContent))
@@ -175,9 +175,9 @@ public partial class SettingsWindow : Window
             StyleSegment(SetFarBtn, s.Config.DistancePreset == DistancePreset.Far);
             StyleSegment(SetCustomBtn, s.Config.DistancePreset == DistancePreset.CustomCalibrated);
 
-            CalDeskText.Text = SesameBackendClient.ReferenceDistanceText(s.Config.CalibratedNearRssi, s.Config.CalibratedNearRssi);
-            CalUnlockText.Text = SesameBackendClient.ReferenceDistanceText(s.Config.UnlockThresholdRssi, s.Config.CalibratedNearRssi);
-            CalLockText.Text = SesameBackendClient.ReferenceDistanceText(s.Config.LockThresholdRssi, s.Config.CalibratedNearRssi);
+            CalDeskText.Text = SesameBackendClient.ReferenceDistanceText(s.Config.CalibratedNearRssi, s.Config.CalibratedNearRssi, s.Config.CalibratedFarRssi);
+            CalUnlockText.Text = SesameBackendClient.ReferenceDistanceText(s.Config.UnlockThresholdRssi, s.Config.CalibratedNearRssi, s.Config.CalibratedFarRssi);
+            CalLockText.Text = SesameBackendClient.ReferenceDistanceText(s.Config.LockThresholdRssi, s.Config.CalibratedNearRssi, s.Config.CalibratedFarRssi);
 
             StartCalBtn.Content = s.CalibrationPhase == CalibrationUiPhase.Idle ? "两步实景标定" : "取消标定";
             StartCalBtn.IsEnabled = s.Config.HasCompanionSecret || s.CalibrationPhase != CalibrationUiPhase.Idle;
@@ -222,7 +222,7 @@ public partial class SettingsWindow : Window
                 ? RssiFilter.DescribeSignalTrend(s.RssiSamples, s.CurrentFilteredRssi, s.Config.LockThresholdRssi, s.Config.UnlockThresholdRssi)
                 : "暂未收到手机信号";
             SetDiagRow(D4Dot, D4Val, D4Detail, fresh ? UiSeverity.Normal : UiSeverity.Muted,
-                fresh ? $"信号更新正常（{SesameBackendClient.ReferenceDistanceText(s.CurrentFilteredRssi, s.Config.CalibratedNearRssi)}）" : "信号未知",
+                fresh ? $"信号更新正常（{SesameBackendClient.ReferenceDistanceText(s.CurrentFilteredRssi, s.Config.CalibratedNearRssi, s.Config.CalibratedFarRssi)}）" : "信号未知",
                 trend);
 
             var gInd = SesameBackendClient.GetGuardIndicator(s);
@@ -266,7 +266,13 @@ public partial class SettingsWindow : Window
                 ? "Failed（签名不匹配）"
                 : d.LastVerifiedResponseAt is DateTimeOffset lv ? $"Verified · {lv.LocalDateTime:HH:mm:ss}" : "未检测";
             TechRssiText.Text = $"{(s.CurrentRawRssi?.ToString() ?? "未知")} dBm / {(s.CurrentFilteredRssi is double fr ? $"{fr:0.0} dBm" : "未知")}";
-            TechWindowText.Text = $"{d.RssiWindowCapacity} 点中值 / {d.RssiWindowMaxAge:0.0}s（当前 {d.RssiActiveWindowCount} 样本）";
+            string motionTag = d.PhoneMotionState switch
+            {
+                DeviceMotionState.Stationary => " · IMU 静止",
+                DeviceMotionState.Moving => " · IMU 移动中",
+                _ => ""
+            };
+            TechWindowText.Text = $"{d.RssiWindowCapacity} 点中值 / {d.RssiWindowMaxAge:0.0}s（{d.RssiActiveWindowCount} 样本{motionTag}）";
             TechThresholdText.Text = $"工位 {s.Config.CalibratedNearRssi:0} / 开门 {s.Config.UnlockThresholdRssi:0} / 关门 {s.Config.LockThresholdRssi:0} dBm";
             string credTail = string.IsNullOrWhiteSpace(d.LastCredProviderStatus)
                 ? $"管道 {d.ConnectedCredProviderCount}"

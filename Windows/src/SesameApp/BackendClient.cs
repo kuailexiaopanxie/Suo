@@ -228,10 +228,10 @@ public sealed class SesameBackendClient : IDisposable
         return false;
     }
 
-    public static string ReferenceDistanceText(double? rssi, double nearAnchor)
+    public static string ReferenceDistanceText(double? rssi, double nearAnchor, double? farAnchor = null)
     {
         if (rssi is not double v) return "-- m";
-        return $"约 {RssiFilter.ReferenceMeters(v, nearAnchor):0.0} m";
+        return $"约 {RssiFilter.ReferenceMeters(v, nearAnchor, farAnchor):0.0} m";
     }
 
     public static string FormatLastVerifiedResponse(DateTimeOffset? lastPacketAt)

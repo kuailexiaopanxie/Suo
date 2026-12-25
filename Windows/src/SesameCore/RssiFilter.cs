@@ -21,9 +21,9 @@ public sealed class RssiFilter
 
     public RssiFilter(
         int medianWindowSize = 3,
-        double windowMaxAgeSeconds = 2.5,
-        double processNoiseQ = 0.85,
-        double measurementNoiseR = 2.2,
+        double windowMaxAgeSeconds = 6.5,
+        double processNoiseQ = 0.55,
+        double measurementNoiseR = 2.8,
         int maxSamplesHistory = 60)
     {
         _medianWindowSize = Math.Max(1, medianWindowSize);
@@ -62,7 +62,11 @@ public sealed class RssiFilter
         return allowPositiveCloseRange ? rssi <= 20 : rssi < 0;
     }
 
-    public double? Process(int rawRssi, bool allowPositiveCloseRange = false, DateTimeOffset? timestamp = null)
+    public double? Process(
+        int rawRssi,
+        bool allowPositiveCloseRange = false,
+        DateTimeOffset? timestamp = null,
+        DeviceMotionState motionState = DeviceMotionState.Unknown)
     {
         if (!IsValidRssi(rawRssi, allowPositiveCloseRange))
             return _estimateX;
@@ -71,11 +75,21 @@ public sealed class RssiFilter
         int normalizedRaw = rawRssi >= 0 ? -25 : rawRssi;
         double value = normalizedRaw;
 
-        _rawWindow.RemoveAll(s => (now - s.Timestamp).TotalSeconds > _windowMaxAgeSeconds);
-        _rawWindow.Add(new TimedSample(now, value));
-        if (_rawWindow.Count > _medianWindowSize)
+        double activeMaxAge = motionState switch
         {
-            _rawWindow.RemoveRange(0, _rawWindow.Count - _medianWindowSize);
+            DeviceMotionState.Stationary => Math.Max(12.0, _windowMaxAgeSeconds),
+            DeviceMotionState.Moving => Math.Min(2.2, _windowMaxAgeSeconds),
+            _ => _windowMaxAgeSeconds
+        };
+        int activeMaxCount = motionState == DeviceMotionState.Stationary
+            ? Math.Max(5, _medianWindowSize)
+            : _medianWindowSize;
+
+        _rawWindow.RemoveAll(s => (now - s.Timestamp).TotalSeconds > activeMaxAge);
+        _rawWindow.Add(new TimedSample(now, value));
+        if (_rawWindow.Count > activeMaxCount)
+        {
+            _rawWindow.RemoveRange(0, _rawWindow.Count - activeMaxCount);
         }
 
         double medianValue = ComputeMedian(_rawWindow.Select(s => s.Value).ToArray());
@@ -84,15 +98,31 @@ public sealed class RssiFilter
         if (_estimateX is double prevX)
         {
             double innovation = medianValue - prevX;
-            bool isConsistentTrend = (innovation * _lastInnovation > 0) && Math.Abs(innovation) >= 5.0;
-            bool isLargeStep = Math.Abs(innovation) >= 8.5;
+            bool isConsistentTrend = (innovation * _lastInnovation > 0) && Math.Abs(innovation) >= 4.5;
+            bool isConfirmedLargeStep = (_rawWindow.Count >= _medianWindowSize) && Math.Abs(innovation) >= 9.5;
 
-            double effectiveQ = (isLargeStep || isConsistentTrend)
-                ? Math.Max(6.5, _processNoiseQ * 10.0)
-                : _processNoiseQ;
+            double effectiveQ;
+            double effectiveR;
+            switch (motionState)
+            {
+                case DeviceMotionState.Stationary:
+                    effectiveQ = 0.08;
+                    effectiveR = 6.0;
+                    break;
+                case DeviceMotionState.Moving:
+                    effectiveQ = (isConfirmedLargeStep || isConsistentTrend) ? 8.5 : Math.Max(2.4, _processNoiseQ * 4.0);
+                    effectiveR = 1.6;
+                    break;
+                default:
+                    effectiveQ = (isConfirmedLargeStep || isConsistentTrend)
+                        ? Math.Max(6.5, _processNoiseQ * 10.0)
+                        : _processNoiseQ;
+                    effectiveR = _measurementNoiseR;
+                    break;
+            }
 
             double predictedP = _errorCovarianceP + effectiveQ;
-            double kalmanGain = predictedP / (predictedP + _measurementNoiseR);
+            double kalmanGain = predictedP / (predictedP + effectiveR);
             double updatedX = prevX + kalmanGain * innovation;
 
             _errorCovarianceP = (1.0 - kalmanGain) * predictedP;
@@ -127,13 +157,22 @@ public sealed class RssiFilter
     }
 
     /// <summary>
-    /// Smooth UI-only reference distance in meters anchored to the calibrated desk RSSI.
+    /// Smooth UI-only reference distance in meters anchored to the calibrated desk RSSI,
+    /// optionally scaled by the user's real-world far calibration point to fit actual room & antenna path-loss slope.
     /// </summary>
-    public static double ReferenceMeters(double rssi, double nearAnchor)
+    public static double ReferenceMeters(double rssi, double nearAnchor, double? farAnchor = null)
     {
-        double drop = nearAnchor - rssi;
-        if (drop <= 0)
-            return Math.Max(0.2, 0.4 + drop * 0.02);
+        double rawDrop = nearAnchor - rssi;
+        if (rawDrop <= 0)
+            return Math.Max(0.2, 0.4 + rawDrop * 0.02);
+
+        double roomScale = 1.0;
+        if (farAnchor is double far)
+        {
+            double farSpan = Math.Clamp(nearAnchor - far, 10.0, 36.0);
+            roomScale = farSpan / 18.0;
+        }
+        double drop = rawDrop / roomScale;
 
         (double Drop, double Meters)[] anchors =
         [
