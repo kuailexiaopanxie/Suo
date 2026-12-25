@@ -133,6 +133,7 @@ final class CompanionBLEClient: NSObject, ObservableObject {
     private var knownRemoteMacIdByPeripheralUUID: [UUID: String] = [:]
     private var wrongPeripheralsByMacId: [String: Set<UUID>] = [:]
     private var hasSentInitialResponseByMacId: [String: Bool] = [:]
+    private var lastRespondedChallengeSeqByMacId: [String: UInt32] = [:]
     private var burstInFlightByMacId: [String: Bool] = [:]
     private var burstTargetCountByMacId: [String: Int] = [:]
     private var burstDeadlineByMacId: [String: Date] = [:]
@@ -447,6 +448,8 @@ final class CompanionBLEClient: NSObject, ObservableObject {
         didProbeSilenceByMacId.removeValue(forKey: macId)
         serviceRediscoverAttemptsByMacId.removeValue(forKey: macId)
         identityVerifiedByMacId.removeValue(forKey: macId)
+        hasSentInitialResponseByMacId.removeValue(forKey: macId)
+        lastRespondedChallengeSeqByMacId.removeValue(forKey: macId)
         cancelRssiBurst(for: macId)
         syncMotionMonitorLifecycle()
         updateLiveState(for: macId) { $0.isConnected = false }
@@ -494,12 +497,14 @@ final class CompanionBLEClient: NSObject, ObservableObject {
         guard let comp = pairedComputers.first(where: { $0.macId == macId }),
               let secret = comp.secretData,
               let challenge = latestChallenges[macId],
+              lastRespondedChallengeSeqByMacId[macId] != challenge.sequence,
               let p = peripheralsByMacId[macId],
               let respChar = responseChars[macId],
               p.state == .connected else {
             return
         }
 
+        lastRespondedChallengeSeqByMacId[macId] = challenge.sequence
         hasSentInitialResponseByMacId[macId] = true
         var flags: ResponseFlags = [.heartbeat]
         if let queued = pendingFlagsByMacId.removeValue(forKey: macId) {
@@ -745,6 +750,7 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
             self.serviceRediscoverAttemptsByMacId.removeValue(forKey: macId)
             self.identityVerifiedByMacId.removeValue(forKey: macId)
             self.hasSentInitialResponseByMacId.removeValue(forKey: macId)
+            self.lastRespondedChallengeSeqByMacId.removeValue(forKey: macId)
             self.cancelRssiBurst(for: macId)
             self.syncMotionMonitorLifecycle()
 
@@ -1015,11 +1021,11 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
                 self.cancelRssiBurst(for: macId)
                 self.burstInFlightByMacId[macId] = true
                 self.burstTargetCountByMacId[macId] = useSeatedBurst ? 3 : 1
-                self.burstDeadlineByMacId[macId] = Date().addingTimeInterval(useSeatedBurst ? 0.32 : 0.0)
+                self.burstDeadlineByMacId[macId] = Date().addingTimeInterval(useSeatedBurst ? 0.38 : 0.0)
                 self.burstSamplesByMacId[macId] = []
 
                 self.burstSafetyTaskByMacId[macId] = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 550_000_000)
+                    try? await Task.sleep(nanoseconds: 750_000_000)
                     guard !Task.isCancelled, let self, self.burstInFlightByMacId[macId] == true else { return }
                     self.finishRssiBurstAndRespond(for: macId)
                 }
@@ -1033,7 +1039,10 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
         let value = RSSI.intValue
         let hasError = (error != nil)
         Task { @MainActor in
-            guard let macId = self.macIdByPeripheralUUID[peripheral.identifier] else { return }
+            guard let macId = self.macIdByPeripheralUUID[peripheral.identifier],
+                  self.burstInFlightByMacId[macId] == true else {
+                return
+            }
             if !hasError && RSSIFilter.isValidRSSI(value, allowPositiveCloseRange: true) {
                 self.burstSamplesByMacId[macId, default: []].append(value)
             }
