@@ -256,7 +256,10 @@ public partial class SettingsWindow : Window
             TechBleText.Text = !d.BluetoothAvailable ? "无蓝牙适配器"
                 : !d.BluetoothPoweredOn ? "PoweredOff"
                 : !d.PeripheralRoleSupported ? "网卡不支持 Peripheral Role"
-                : s.IsCompanionConnected ? $"Connected（订阅 {d.SubscribedCentralCount} 台）" : "PoweredOn / 未连接";
+                : !s.IsCompanionConnected ? "PoweredOn / 未连接"
+                : (d.RejectedCentralCount > 0 || d.IgnoredUnauthorizedCount > 0)
+                    ? $"Connected（主设备 {d.SubscribedCentralCount} 台 · 已隔离旧设备 {Math.Max(d.RejectedCentralCount, 1)} 台）"
+                    : $"Connected（订阅 {d.SubscribedCentralCount} 台）";
             TechGattText.Text = $"{(d.ServiceRegistered ? "已注册" : "未注册")} · {(d.IsAdvertising ? "广播中" : "未广播")} · 53554F4B";
             TechCrText.Text = $"{(d.IsHighFrequencyMode ? "高频" : "常规")} {d.ChallengeIntervalMs / 1000.0:0.00}s · 超时 {d.ConsecutiveChallengeTimeouts} 次";
             TechHmacText.Text = SesameBackendClient.HasActiveCredentialMismatch(s)

@@ -9,6 +9,8 @@ public struct CompanionDiagnosticSnapshot: Equatable {
     public var serviceRegistered: Bool = false
     public var isAdvertising: Bool = false
     public var subscribedCentralCount: Int = 0
+    public var rejectedCentralCount: Int = 0
+    public var ignoredUnauthorizedCount: Int = 0
     public var isHighFrequencyMode: Bool = false
     public var challengeIntervalMs: Int = 2200
     public var lastChallengeSentAt: Date?
@@ -52,6 +54,9 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
     private var isServerEnabled: Bool = false
 
     private var subscribedCentrals: [UUID: CBCentral] = [:]
+    private var authTracker = CentralAuthorizationTracker<UUID>()
+    private var consumedSequencesByCentral: [UUID: Set<UInt32>] = [:]
+    private var reportedCompanionConnected: Bool = false
     private var challengeSequence: UInt32 = 1
     private var recentChallenges: [(packet: ChallengePacket, issuedAt: Date)] = []
 
@@ -96,9 +101,17 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
     public func configure(macID: String, sharedSecret: Data?, enabled: Bool) {
         gattQueue.async { [weak self] in
             guard let self else { return }
+            let secretChanged = (self.activeSecret != sharedSecret)
             self.macID = macID
             self.activeSecret = sharedSecret
             self.isServerEnabled = enabled
+            if secretChanged {
+                self.authTracker.resetForSecretChange()
+                self.consumedSequencesByCentral.removeAll()
+                self.lastAuthFailure = nil
+                self.lastAuthFailureAt = nil
+                self.syncReportedConnectionState()
+            }
 
             if enabled {
                 if self.peripheralManager == nil {
@@ -155,12 +168,20 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
 
             self.pendingPairingSecret = freshSecret
             self.pendingPairingExpiresAt = now.addingTimeInterval(180)
+            self.authTracker.resetForPairingOrRetry()
             self.isHighFrequencyMode = true
+            self.syncReportedConnectionState()
 
             if self.peripheralManager == nil {
                 self.peripheralManager = CBPeripheralManager(delegate: self, queue: self.gattQueue)
             } else if let pm = self.peripheralManager, pm.state == .poweredOn {
-                self.ensureServiceAndAdvertising(on: pm)
+                if self.serviceRegistered {
+                    // Restart advertising burst so newly scanning phones discover this Mac immediately
+                    if pm.isAdvertising { pm.stopAdvertising() }
+                    self.startBLEAdvertising(on: pm)
+                } else {
+                    self.ensureServiceAndAdvertising(on: pm)
+                }
             }
             self.rescheduleChallengeTimer()
             self.emitPairingState(.waitingForQRScan(qrContent: qrText, expiresAt: now.addingTimeInterval(180)))
@@ -172,6 +193,7 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
             guard let self else { return }
             self.pendingPairingSecret = nil
             self.pendingPairingExpiresAt = nil
+            self.syncReportedConnectionState()
             self.emitPairingState(.idle)
         }
     }
@@ -194,6 +216,8 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
             guard let self else { return }
             self.consecutiveChallengeTimeouts = 0
             self.awaitingResponseSinceLastChallenge = false
+            self.authTracker.resetForPairingOrRetry()
+            self.syncReportedConnectionState()
             if let pm = self.peripheralManager, pm.state == .poweredOn, self.isServerEnabled {
                 self.ensureServiceAndAdvertising(on: pm)
             }
@@ -202,12 +226,57 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
         }
     }
 
+    private func activeSubscribedCentrals() -> [CBCentral] {
+        let subscribedIDs = Set(subscribedCentrals.keys)
+        let targetIDs = authTracker.challengeTargetIDs(
+            subscribedIDs: subscribedIDs,
+            isPairingActive: pendingPairingSecret != nil
+        )
+        return targetIDs.compactMap { subscribedCentrals[$0] }
+    }
+
+    private func syncReportedConnectionState() {
+        let connected = authTracker.isEffectivelyConnected(
+            subscribedIDs: Set(subscribedCentrals.keys),
+            isPairingActive: pendingPairingSecret != nil
+        )
+        if reportedCompanionConnected != connected {
+            reportedCompanionConnected = connected
+            if !connected {
+                awaitingResponseSinceLastChallenge = false
+                consecutiveChallengeTimeouts = 0
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.onCompanionConnectionChanged?(connected)
+            }
+        }
+    }
+
+    private func pruneRecentChallenges(now: Date) {
+        recentChallenges = recentChallenges.filter { now.timeIntervalSince($0.issuedAt) <= 12.0 }.suffix(6)
+        let activeSeqs = Set(recentChallenges.map(\.packet.sequence))
+        for key in Array(consumedSequencesByCentral.keys) {
+            let remaining = consumedSequencesByCentral[key]?.intersection(activeSeqs) ?? []
+            if remaining.isEmpty {
+                consumedSequencesByCentral.removeValue(forKey: key)
+            } else {
+                consumedSequencesByCentral[key] = remaining
+            }
+        }
+    }
+
     private func emitDiagnostics() {
         let intervalMs = (isHighFrequencyMode || pendingPairingSecret != nil) ? 750 : 2200
+        let subscribedIDs = Set(subscribedCentrals.keys)
         var snap = CompanionDiagnosticSnapshot()
         snap.serviceRegistered = serviceRegistered
         snap.isAdvertising = peripheralManager?.isAdvertising ?? false
-        snap.subscribedCentralCount = subscribedCentrals.count
+        snap.subscribedCentralCount = authTracker.challengeTargetIDs(
+            subscribedIDs: subscribedIDs,
+            isPairingActive: pendingPairingSecret != nil
+        ).count
+        snap.rejectedCentralCount = authTracker.activeRejectedCount(in: subscribedIDs)
+        snap.ignoredUnauthorizedCount = authTracker.ignoredUnauthorizedCount
         snap.isHighFrequencyMode = isHighFrequencyMode
         snap.challengeIntervalMs = intervalMs
         snap.lastChallengeSentAt = lastChallengeSentAt
@@ -298,17 +367,19 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
     }
 
     private func broadcastFreshChallenge() {
-        guard let pm = peripheralManager, pm.state == .poweredOn,
-              let chChar = challengeChar,
-              !subscribedCentrals.isEmpty else {
-            return
-        }
-
         // Expire pending QR pairing if past 180s
         if let exp = pendingPairingExpiresAt, Date() > exp {
             pendingPairingSecret = nil
             pendingPairingExpiresAt = nil
+            syncReportedConnectionState()
             emitPairingState(.failed("二维码已过期，请重新生成"))
+        }
+
+        let targets = activeSubscribedCentrals()
+        guard let pm = peripheralManager, pm.state == .poweredOn,
+              let chChar = challengeChar,
+              !targets.isEmpty else {
+            return
         }
 
         if awaitingResponseSinceLastChallenge,
@@ -328,24 +399,45 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
         lastChallengeSentAt = now
         awaitingResponseSinceLastChallenge = true
         recentChallenges.append((packet, now))
-        // Keep only recent 4 challenges within 12 seconds for anti-replay
-        recentChallenges = recentChallenges.filter { now.timeIntervalSince($0.issuedAt) <= 12.0 }.suffix(4)
+        pruneRecentChallenges(now: now)
 
         let encoded = packet.encode()
         chChar.value = encoded
-        _ = pm.updateValue(encoded, for: chChar, onSubscribedCentrals: nil)
+        let targetCentrals: [CBCentral]? = (pendingPairingSecret != nil) ? nil : targets
+        _ = pm.updateValue(encoded, for: chChar, onSubscribedCentrals: targetCentrals)
         // Avoid double MainActor wakeup during healthy steady state (processVerifiedHeartbeat emits ~50ms later)
         if consecutiveChallengeTimeouts > 0 || lastVerifiedResponseAt == nil {
             emitDiagnostics()
         }
     }
 
-    private func pushLockStatusNotification() {
+    private func sendTargetedProbeChallenge(to central: CBCentral) {
+        guard let pm = peripheralManager, pm.state == .poweredOn,
+              let chChar = challengeChar else { return }
+        challengeSequence &+= 1
+        var flags: ChallengeFlags = []
+        if isMacScreenLocked { flags.insert(.macScreenLocked) }
+        if isHighFrequencyMode { flags.insert(.highFrequencyMode) }
+        if pendingPairingSecret != nil { flags.insert(.pairingHandshake) }
+
+        let packet = ChallengePacket(flags: flags, sequence: challengeSequence)
+        let now = Date()
+        recentChallenges.append((packet, now))
+        pruneRecentChallenges(now: now)
+
+        let encoded = packet.encode()
+        chChar.value = encoded
+        _ = pm.updateValue(encoded, for: chChar, onSubscribedCentrals: [central])
+    }
+
+    private func pushLockStatusNotification(to centrals: [CBCentral]? = nil) {
         guard let pm = peripheralManager, pm.state == .poweredOn,
               let stChar = statusChar else { return }
+        let targets = centrals ?? activeSubscribedCentrals()
+        guard !targets.isEmpty else { return }
         let payload = Data([isMacScreenLocked ? 0x01 : 0x00])
         stChar.value = payload
-        _ = pm.updateValue(payload, for: stChar, onSubscribedCentrals: nil)
+        _ = pm.updateValue(payload, for: stChar, onSubscribedCentrals: targets)
     }
 
     // MARK: - CBPeripheralManagerDelegate
@@ -360,11 +452,8 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
             rescheduleChallengeTimer()
         } else if state != .poweredOn {
             subscribedCentrals.removeAll()
-            awaitingResponseSinceLastChallenge = false
-            consecutiveChallengeTimeouts = 0
-            DispatchQueue.main.async { [weak self] in
-                self?.onCompanionConnectionChanged?(false)
-            }
+            consumedSequencesByCentral.removeAll()
+            syncReportedConnectionState()
         }
         emitDiagnostics()
     }
@@ -395,46 +484,64 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
 
     public func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
         guard characteristic.uuid == Self.challengeCharUUID else { return }
-        let wasEmpty = subscribedCentrals.isEmpty
+        let isPairing = (pendingPairingSecret != nil)
         subscribedCentrals[central.identifier] = central
-        consecutiveChallengeTimeouts = 0
-        if wasEmpty {
-            DispatchQueue.main.async { [weak self] in
-                self?.onCompanionConnectionChanged?(true)
-            }
+        syncReportedConnectionState()
+
+        if !isPairing && authTracker.rejectedCentralIDs.contains(central.identifier) {
+            emitDiagnostics()
+            return
         }
-        // Push an immediate fresh challenge so RSSI & pairing handshake complete in < 200ms
-        broadcastFreshChallenge()
-        pushLockStatusNotification()
+
+        let targetIDs = authTracker.challengeTargetIDs(
+            subscribedIDs: Set(subscribedCentrals.keys),
+            isPairingActive: isPairing
+        )
+        if targetIDs.contains(central.identifier) {
+            consecutiveChallengeTimeouts = 0
+            // Push an immediate fresh challenge so RSSI & pairing handshake complete in < 200ms
+            broadcastFreshChallenge()
+            pushLockStatusNotification(to: [central])
+        } else {
+            // Non-rejected central joined while an authorized central is already active:
+            // give it one isolated probe challenge (handles RPA rotation cleanly without disturbing master phone).
+            sendTargetedProbeChallenge(to: central)
+        }
         emitDiagnostics()
     }
 
     public func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
         guard characteristic.uuid == Self.challengeCharUUID else { return }
         subscribedCentrals.removeValue(forKey: central.identifier)
-        if subscribedCentrals.isEmpty {
-            awaitingResponseSinceLastChallenge = false
-            consecutiveChallengeTimeouts = 0
-            DispatchQueue.main.async { [weak self] in
-                self?.onCompanionConnectionChanged?(false)
-            }
-        }
+        consumedSequencesByCentral.removeValue(forKey: central.identifier)
+        syncReportedConnectionState()
         emitDiagnostics()
     }
 
     public func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
         if request.characteristic.uuid == Self.challengeCharUUID {
-            if let latest = recentChallenges.last?.packet {
-                request.value = latest.encode()
-            } else {
-                challengeSequence &+= 1
-                let pkt = ChallengePacket(sequence: challengeSequence)
-                recentChallenges.append((pkt, Date()))
-                request.value = pkt.encode()
+            if authTracker.shouldRejectUnauthorizedRead(
+                from: request.central.identifier,
+                isPairingActive: pendingPairingSecret != nil
+            ) {
+                peripheral.respond(to: request, withResult: .insufficientAuthorization)
+                return
             }
+            // Always mint a fresh unconsumed challenge on explicit GATT Read so on-demand
+            // phone commands (Remote Lock / Biometric Unlock) never collide with a consumed heartbeat sequence.
+            challengeSequence &+= 1
+            var flags: ChallengeFlags = []
+            if isMacScreenLocked { flags.insert(.macScreenLocked) }
+            if isHighFrequencyMode { flags.insert(.highFrequencyMode) }
+            if pendingPairingSecret != nil { flags.insert(.pairingHandshake) }
+            let pkt = ChallengePacket(flags: flags, sequence: challengeSequence)
+            let now = Date()
+            recentChallenges.append((pkt, now))
+            pruneRecentChallenges(now: now)
+            request.value = pkt.encode()
             peripheral.respond(to: request, withResult: .success)
         } else if request.characteristic.uuid == Self.statusCharUUID {
-            request.value = Data([isMacScreenLocked ? 0x01 : 0x00])
+            request.value = StatusPayload.encode(isScreenLocked: isMacScreenLocked, macID: macID)
             peripheral.respond(to: request, withResult: .success)
         } else {
             peripheral.respond(to: request, withResult: .attributeNotFound)
@@ -448,47 +555,71 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
                 peripheral.respond(to: req, withResult: .invalidAttributeValueLength)
                 continue
             }
-            handleIncomingSignedResponse(data)
+            handleIncomingSignedResponse(data, from: req.central)
             peripheral.respond(to: req, withResult: .success)
         }
     }
 
-    private func handleIncomingSignedResponse(_ data: Data) {
+    private func handleIncomingSignedResponse(_ data: Data, from central: CBCentral) {
         let now = Date()
-        let validChallenges = recentChallenges.map(\.packet)
+        let centralID = central.identifier
+        let consumed = consumedSequencesByCentral[centralID] ?? []
+        let validChallenges = recentChallenges
+            .map(\.packet)
+            .filter { !consumed.contains($0.sequence) }
+        let subscribedIDs = Set(subscribedCentrals.keys)
+        let isPairingActive = (pendingPairingSecret != nil)
 
         // 1. Check pending QR pairing secret first (for brand-new pairing)
+        var pendingFailure: ResponseVerificationFailure?
         if let pendingSecret = pendingPairingSecret,
            let exp = pendingPairingExpiresAt,
-           now <= exp,
-           case .verified(let verified) = SuoCryptoAuth.verifyResponseDetailed(
-               data,
-               validChallenges: validChallenges,
-               macID: macID,
-               secret: pendingSecret
-           ) {
-            consumeChallenge(sequence: verified.sequence)
-            activeSecret = pendingSecret
-            pendingPairingSecret = nil
-            pendingPairingExpiresAt = nil
-            lastAuthFailure = nil
-            lastAuthFailureAt = nil
-            lastCommunicationError = nil
-            consecutiveChallengeTimeouts = 0
-            awaitingResponseSinceLastChallenge = false
-            rssiFilter.reset()
+           now <= exp {
+            switch SuoCryptoAuth.verifyResponseDetailed(
+                data,
+                validChallenges: validChallenges,
+                macID: macID,
+                secret: pendingSecret
+            ) {
+            case .verified(let verified):
+                consumeChallenge(sequence: verified.sequence, for: centralID)
+                activeSecret = pendingSecret
+                pendingPairingSecret = nil
+                pendingPairingExpiresAt = nil
+                authTracker.recordVerified(
+                    centralID: centralID,
+                    now: now,
+                    subscribedIDs: subscribedIDs,
+                    isNewPairing: true
+                )
+                syncReportedConnectionState()
+                lastAuthFailure = nil
+                lastAuthFailureAt = nil
+                lastCommunicationError = nil
+                consecutiveChallengeTimeouts = 0
+                awaitingResponseSinceLastChallenge = false
+                rssiFilter.reset()
 
-            let phoneLabel = verified.phoneName.isEmpty ? "手机" : verified.phoneName
-            DispatchQueue.main.async { [weak self] in
-                self?.onPairingCompleted?(phoneLabel, pendingSecret)
+                let phoneLabel = verified.phoneName.isEmpty ? "手机" : verified.phoneName
+                DispatchQueue.main.async { [weak self] in
+                    self?.onPairingCompleted?(phoneLabel, pendingSecret)
+                }
+                emitPairingState(.pairedSuccessfully(deviceName: phoneLabel))
+                processVerifiedHeartbeat(verified, now: now)
+                return
+
+            case .failed(let fail):
+                pendingFailure = fail
             }
-            emitPairingState(.pairedSuccessfully(deviceName: phoneLabel))
-            processVerifiedHeartbeat(verified, now: now)
-            return
         }
 
         // 2. Verify against established 32-byte shared secret
         guard let secret = activeSecret else {
+            if let pendingFailure {
+                lastCommunicationError = "配对握手未通过：\(pendingFailure.technicalDescription)"
+                lastCommunicationErrorAt = now
+                emitDiagnostics()
+            }
             return
         }
 
@@ -499,7 +630,14 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
             secret: secret
         ) {
         case .verified(let verified):
-            consumeChallenge(sequence: verified.sequence)
+            consumeChallenge(sequence: verified.sequence, for: centralID)
+            authTracker.recordVerified(
+                centralID: centralID,
+                now: now,
+                subscribedIDs: subscribedIDs,
+                isNewPairing: false
+            )
+            syncReportedConnectionState()
             lastAuthFailure = nil
             lastAuthFailureAt = nil
             lastCommunicationError = nil
@@ -508,16 +646,26 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
             processVerifiedHeartbeat(verified, now: now)
 
         case .failed(let failure):
-            lastAuthFailure = failure
-            lastAuthFailureAt = now
-            lastCommunicationError = failure.technicalDescription
-            lastCommunicationErrorAt = now
+            let shouldReport = authTracker.shouldReportFailure(
+                failure,
+                from: centralID,
+                now: now,
+                subscribedIDs: subscribedIDs,
+                isPairingActive: isPairingActive
+            )
+            syncReportedConnectionState()
+            if shouldReport {
+                lastAuthFailure = failure
+                lastAuthFailureAt = now
+                lastCommunicationError = failure.technicalDescription
+                lastCommunicationErrorAt = now
+            }
             emitDiagnostics()
         }
     }
 
-    private func consumeChallenge(sequence: UInt32) {
-        recentChallenges.removeAll { $0.packet.sequence == sequence }
+    private func consumeChallenge(sequence: UInt32, for centralID: UUID) {
+        consumedSequencesByCentral[centralID, default: []].insert(sequence)
     }
 
     private func processVerifiedHeartbeat(_ verified: VerifiedResponse, now: Date) {
@@ -535,6 +683,7 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
             DispatchQueue.main.async { [weak self] in
                 self?.onRemoteLockRequested?(phoneLabel)
             }
+            emitDiagnostics()
             return
         }
 

@@ -11,6 +11,7 @@ import com.opensesame.companion.core.QrLumaDecoder
 import com.opensesame.companion.core.QrPairingPayload
 import com.opensesame.companion.core.ResponseFlags
 import com.opensesame.companion.core.SemanticVersion
+import com.opensesame.companion.core.StatusPayload
 import com.opensesame.companion.core.SuoCryptoAuth
 import com.opensesame.companion.core.SuoGattConstants
 import org.junit.Assert.assertArrayEquals
@@ -167,5 +168,19 @@ class SuoProtocolTest {
         assertEquals("E109B229-8354-4804-AE74-A936145DEB6D", parsed!!.macId)
         assertEquals("小螃蟹的 MacBook Pro", parsed.macName)
         assertArrayEquals(secret, parsed.secretBytes())
+    }
+
+    @Test
+    fun statusPayload_encodesComputerIdAndSupportsLegacyOneByte() {
+        val full = StatusPayload.encode(isScreenLocked = true, macId = "MAC-UUID-4455")
+        val decodedFull = StatusPayload.decode(full)
+        assertNotNull(decodedFull)
+        assertTrue(decodedFull!!.isScreenLocked)
+        assertEquals("MAC-UUID-4455", decodedFull.remoteMacId)
+
+        val legacy = StatusPayload.decode(byteArrayOf(0x00))
+        assertNotNull(legacy)
+        assertFalse(legacy!!.isScreenLocked)
+        assertNull(legacy.remoteMacId)
     }
 }

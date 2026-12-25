@@ -257,4 +257,74 @@ struct SuoCoreTests {
         #expect(!AppUpdateConstants.isTrustedDownloadURL("http://github.com/evil.zip"))
         #expect(!AppUpdateConstants.isTrustedDownloadURL("https://evil.example.com/a.zip"))
     }
+
+    @Test("CentralAuthorizationTracker isolates stale paired phone and preserves auto-lock on master disconnect")
+    func centralAuthorizationTrackerIsolatesStalePhone() {
+        var tracker = CentralAuthorizationTracker<String>()
+        let t0 = Date(timeIntervalSince1970: 50_000)
+        let oldIPhone = "CENTRAL-OLD-IPHONE"
+        let newXiaomi = "CENTRAL-NEW-XIAOMI"
+
+        // Both phones are subscribed when user finishes QR pairing on Xiaomi
+        let both: Set<String> = [oldIPhone, newXiaomi]
+        tracker.recordVerified(centralID: newXiaomi, now: t0, subscribedIDs: both, isNewPairing: true)
+
+        // Only Xiaomi receives periodic challenges; old iPhone is immediately isolated
+        #expect(tracker.challengeTargetIDs(subscribedIDs: both, isPairingActive: false) == [newXiaomi])
+        #expect(tracker.shouldRejectUnauthorizedRead(from: oldIPhone, isPairingActive: false) == true)
+        #expect(tracker.shouldRejectUnauthorizedRead(from: newXiaomi, isPairingActive: false) == false)
+
+        // Old iPhone replies with revoked secret -> MUST NOT poison active verification status
+        let shouldReportOldFail = tracker.shouldReportFailure(
+            .invalidSignature,
+            from: oldIPhone,
+            now: t0.addingTimeInterval(1.0),
+            subscribedIDs: both,
+            isPairingActive: false
+        )
+        #expect(shouldReportOldFail == false)
+        #expect(tracker.ignoredUnauthorizedCount == 1)
+
+        // Xiaomi walks away and unsubscribes while old iPhone stays on desk -> effectively disconnected so Mac locks!
+        let onlyOld: Set<String> = [oldIPhone]
+        #expect(tracker.isEffectivelyConnected(subscribedIDs: onlyOld, isPairingActive: false) == false)
+
+        // Even 30s later, old iPhone's invalid signature remains isolated
+        let lateOldFail = tracker.shouldReportFailure(
+            .invalidSignature,
+            from: oldIPhone,
+            now: t0.addingTimeInterval(30.0),
+            subscribedIDs: onlyOld,
+            isPairingActive: false
+        )
+        #expect(lateOldFail == false)
+
+        // If user starts fresh QR pairing on Mac, old iPhone is allowed to re-pair again
+        tracker.resetForPairingOrRetry()
+        #expect(tracker.challengeTargetIDs(subscribedIDs: onlyOld, isPairingActive: true) == onlyOld)
+        #expect(tracker.shouldRejectUnauthorizedRead(from: oldIPhone, isPairingActive: true) == false)
+
+        // Single-phone genuine mismatch (when no authorized central exists) IS still reported truthfully
+        tracker.resetForSecretChange()
+        let genuineFail = tracker.shouldReportFailure(
+            .invalidSignature,
+            from: newXiaomi,
+            now: t0.addingTimeInterval(40.0),
+            subscribedIDs: [newXiaomi],
+            isPairingActive: false
+        )
+        #expect(genuineFail == true)
+    }
+
+    @Test("StatusPayload encodes computer identity while staying backward-compatible with legacy 1-byte lock state")
+    func statusPayloadRoundTripAndLegacyCompat() {
+        let full = StatusPayload.encode(isScreenLocked: true, macID: "MAC-UUID-9988")
+        let decodedFull = StatusPayload.decode(full)
+        #expect(decodedFull?.isScreenLocked == true)
+        #expect(decodedFull?.macID == "MAC-UUID-9988")
+
+        let legacy = StatusPayload.decode(Data([0x00]))
+        #expect(legacy?.isScreenLocked == false)
+        #expect(legacy?.macID == nil)
+    }
 }

@@ -332,3 +332,169 @@ public static class SuoCryptoAuth
         return ResponseVerificationResult.Ok(new VerifiedResponse(flags, rssi, seq, nonce, phoneName));
     }
 }
+
+/// <summary>
+/// Tracks the currently authorized BLE Central so stale / previously-paired phones
+/// cannot poison the active phone's HMAC status, hijack connection state, or block auto-lock.
+/// </summary>
+public sealed class CentralAuthorizationTracker
+{
+    private readonly HashSet<string> _rejectedIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _invalidSigIds = new(StringComparer.OrdinalIgnoreCase);
+
+    public string? AuthorizedCentralId { get; private set; }
+    public DateTimeOffset? LastAuthorizedVerifiedAt { get; private set; }
+    public int IgnoredUnauthorizedCount { get; private set; }
+
+    public bool IsRejected(string centralId) => _rejectedIds.Contains(centralId);
+
+    public void ResetForSecretChange()
+    {
+        AuthorizedCentralId = null;
+        LastAuthorizedVerifiedAt = null;
+        _rejectedIds.Clear();
+        _invalidSigIds.Clear();
+        IgnoredUnauthorizedCount = 0;
+    }
+
+    public void ResetForPairingOrRetry()
+    {
+        _rejectedIds.Clear();
+        _invalidSigIds.Clear();
+    }
+
+    public void RecordVerified(
+        string centralId,
+        DateTimeOffset now,
+        IReadOnlySet<string> subscribedIds,
+        bool isNewPairing)
+    {
+        AuthorizedCentralId = centralId;
+        LastAuthorizedVerifiedAt = now;
+        _rejectedIds.Remove(centralId);
+        _invalidSigIds.Remove(centralId);
+
+        if (isNewPairing)
+        {
+            foreach (var other in subscribedIds)
+            {
+                if (!string.Equals(other, centralId, StringComparison.OrdinalIgnoreCase))
+                    _rejectedIds.Add(other);
+            }
+        }
+        foreach (var bad in _invalidSigIds)
+        {
+            if (!string.Equals(bad, centralId, StringComparison.OrdinalIgnoreCase))
+                _rejectedIds.Add(bad);
+        }
+        _invalidSigIds.Clear();
+    }
+
+    public bool ShouldReportFailure(
+        ResponseVerificationFailure failure,
+        string centralId,
+        DateTimeOffset now,
+        IReadOnlySet<string> subscribedIds,
+        bool isPairingActive)
+    {
+        if (failure == ResponseVerificationFailure.InvalidSignature)
+        {
+            _invalidSigIds.Add(centralId);
+        }
+
+        bool authorizedIsDifferent = AuthorizedCentralId is not null
+            && !string.Equals(AuthorizedCentralId, centralId, StringComparison.OrdinalIgnoreCase);
+
+        bool authorizedIsLive = false;
+        if (AuthorizedCentralId is not null)
+        {
+            if (subscribedIds.Contains(AuthorizedCentralId))
+            {
+                authorizedIsLive = true;
+            }
+            else if (LastAuthorizedVerifiedAt is DateTimeOffset last && (now - last).TotalSeconds < 15.0)
+            {
+                authorizedIsLive = true;
+            }
+        }
+
+        if (!isPairingActive && _rejectedIds.Contains(centralId))
+        {
+            IgnoredUnauthorizedCount++;
+            return false;
+        }
+
+        if (authorizedIsDifferent && authorizedIsLive)
+        {
+            if (failure == ResponseVerificationFailure.InvalidSignature && !isPairingActive)
+                _rejectedIds.Add(centralId);
+            IgnoredUnauthorizedCount++;
+            return false;
+        }
+
+        return true;
+    }
+
+    public HashSet<string> ChallengeTargetIds(IReadOnlySet<string> subscribedIds, bool isPairingActive)
+    {
+        var targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (isPairingActive)
+        {
+            foreach (var id in subscribedIds) targets.Add(id);
+            return targets;
+        }
+
+        if (AuthorizedCentralId is not null && subscribedIds.Contains(AuthorizedCentralId))
+        {
+            targets.Add(AuthorizedCentralId);
+            return targets;
+        }
+
+        foreach (var id in subscribedIds)
+        {
+            if (!_rejectedIds.Contains(id)) targets.Add(id);
+        }
+        return targets;
+    }
+
+    public bool IsEffectivelyConnected(IReadOnlySet<string> subscribedIds, bool isPairingActive)
+        => ChallengeTargetIds(subscribedIds, isPairingActive).Count > 0;
+
+    public bool ShouldRejectUnauthorizedRead(string centralId, bool isPairingActive)
+        => !isPairingActive && _rejectedIds.Contains(centralId);
+
+    public int ActiveRejectedCount(IReadOnlySet<string> subscribedIds)
+    {
+        int count = 0;
+        foreach (var id in subscribedIds)
+        {
+            if (_rejectedIds.Contains(id)) count++;
+        }
+        return count;
+    }
+}
+
+/// <summary>
+/// Wire-compatible StatusChar (53554F4B-0004) payload carrying screen lock state plus the computer's unique DeviceId.
+/// Legacy 1-byte clients only inspect byte 0, while updated mobile clients read bytes 1.. to verify exact computer identity.
+/// </summary>
+public static class StatusPayload
+{
+    public static byte[] Encode(bool isScreenLocked, string deviceId)
+    {
+        var idBytes = Encoding.UTF8.GetBytes(deviceId ?? "");
+        var buf = new byte[1 + idBytes.Length];
+        buf[0] = isScreenLocked ? (byte)0x01 : (byte)0x00;
+        Buffer.BlockCopy(idBytes, 0, buf, 1, idBytes.Length);
+        return buf;
+    }
+
+    public static (bool IsScreenLocked, string? DeviceId)? Decode(ReadOnlySpan<byte> data)
+    {
+        if (data.Length == 0) return null;
+        bool locked = data[0] == 0x01;
+        if (data.Length == 1) return (locked, null);
+        var id = Encoding.UTF8.GetString(data.Slice(1)).Trim();
+        return (locked, string.IsNullOrEmpty(id) ? null : id);
+    }
+}

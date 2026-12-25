@@ -29,6 +29,7 @@ import com.opensesame.companion.core.CredentialStore
 import com.opensesame.companion.core.PairedComputerCredential
 import com.opensesame.companion.core.QrPairingPayload
 import com.opensesame.companion.core.ResponseFlags
+import com.opensesame.companion.core.StatusPayload
 import com.opensesame.companion.core.SuoCryptoAuth
 import com.opensesame.companion.core.SuoGattConstants
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -94,6 +95,8 @@ class MultiComputerBleManager(context: Context) {
         var emptyServiceRetries: Int = 0,
         var isSubscribed: Boolean = false,
         var servicesDiscovered: Boolean = false,
+        var servicesDiscoveryRequested: Boolean = false,
+        var identityVerified: Boolean = false,
         var challengeChar: BluetoothGattCharacteristic? = null,
         var responseChar: BluetoothGattCharacteristic? = null,
         var statusChar: BluetoothGattCharacteristic? = null,
@@ -105,7 +108,10 @@ class MultiComputerBleManager(context: Context) {
     )
 
     private val sessionsByMacId = mutableMapOf<String, DeviceSession>()
+    private val knownMacIdByAddress = mutableMapOf<String, String>()
+    private val wrongAddressesByMacId = mutableMapOf<String, MutableSet<String>>()
     private var pendingPairingMacId: String? = null
+    private var pendingPairingStartedAtMs: Long = 0L
     private var isScanning = false
     private var btReceiverRegistered = false
     private var watchdogRunning = false
@@ -295,20 +301,23 @@ class MultiComputerBleManager(context: Context) {
 
         val lower = payload.macName.lowercase()
         val hint = if (lower.contains("mac") || lower.contains("book") || lower.contains("imac")) "macOS" else "Windows"
-        val existingAddr = _uiState.value.pairedComputers.firstOrNull { it.macId == payload.macId }?.deviceAddress
 
         val cred = PairedComputerCredential(
             macId = payload.macId,
             macName = payload.macName,
             serviceUuid = payload.serviceUuid,
             secretBase64 = payload.secretBase64,
-            deviceAddress = existingAddr,
+            deviceAddress = null,
             platformHint = hint
         )
 
         val updated = store.upsert(cred)
         mainHandler.post {
             pendingPairingMacId = cred.macId
+            pendingPairingStartedAtMs = System.currentTimeMillis()
+            wrongAddressesByMacId.remove(cred.macId)
+            // Flush Android's cached GATT handles before disconnecting so freshly restarted desktop servers pair immediately
+            sessionsByMacId[cred.macId]?.gatt?.let { refreshGattCache(it) }
             disconnectSession(cred.macId)
             val live = _uiState.value.liveStates.toMutableMap()
             live[cred.macId] = ComputerLiveState(
@@ -397,7 +406,10 @@ class MultiComputerBleManager(context: Context) {
             return
         }
 
-        val allConnected = paired.all { sessionsByMacId[it.macId]?.isConnected == true }
+        val allConnected = paired.all {
+            val s = sessionsByMacId[it.macId]
+            s?.isConnected == true && s.identityVerified
+        }
         if (allConnected) {
             stopScanning()
             return
@@ -443,6 +455,19 @@ class MultiComputerBleManager(context: Context) {
         val advName = result.scanRecord?.deviceName ?: device.name.orEmpty()
         val macId = resolveMacId(device.address, advName) ?: return
         val comp = _uiState.value.pairedComputers.firstOrNull { it.macId == macId } ?: return
+        val isExplicitMacMatch = advName == "Suo-${macId.take(4)}"
+
+        // Prevent two paired computer slots from opening simultaneous GATT links to the same BLE address
+        val conflictingMacId = sessionsByMacId.values.firstOrNull {
+            it.macId != macId && it.deviceAddress.equals(device.address, ignoreCase = true)
+        }?.macId
+        if (conflictingMacId != null) {
+            if (isExplicitMacMatch) {
+                disconnectSession(conflictingMacId)
+            } else {
+                return
+            }
+        }
 
         val existing = sessionsByMacId[macId]
         val now = System.currentTimeMillis()
@@ -470,22 +495,55 @@ class MultiComputerBleManager(context: Context) {
 
     private fun resolveMacId(address: String, advName: String): String? {
         val paired = _uiState.value.pairedComputers
+        val addrKey = address.uppercase()
+
+        // 0. Authoritative computer identity previously learned via StatusChar (prevents Windows <-> Mac hijack!)
+        knownMacIdByAddress[addrKey]?.let { verifiedId ->
+            return paired.firstOrNull { it.macId.equals(verifiedId, ignoreCase = true) }?.macId
+        }
+
+        fun isBlacklisted(macId: String): Boolean =
+            wrongAddressesByMacId[macId]?.contains(addrKey) == true
+
         // 1. Explicit "Suo-XXXX" macOS local name (immune to 15-min BLE MAC rotation)
         if (advName.startsWith("Suo-")) {
             return paired.firstOrNull { advName == "Suo-${it.macId.take(4)}" }?.macId
         }
         // 2. Saved BLE address match (Windows & static peripheral addresses)
-        paired.firstOrNull { it.deviceAddress.equals(address, ignoreCase = true) }?.let { return it.macId }
+        paired.firstOrNull {
+            it.deviceAddress.equals(address, ignoreCase = true) && !isBlacklisted(it.macId)
+        }?.let { return it.macId }
         // 3. Newly scanned pending computer
+        // macOS always broadcasts "Suo-XXXX" (matched in step 1); hold off non-"Suo-" fallback for 4s
+        // so a nearby Windows PC advertising 53554F4B cannot hijack a fresh MacBook QR pairing!
         val pending = pendingPairingMacId
-        if (pending != null && paired.any { it.macId == pending } && sessionsByMacId[pending]?.isConnected != true) {
-            return pending
+        if (pending != null &&
+            !isBlacklisted(pending) &&
+            sessionsByMacId[pending]?.isConnected != true
+        ) {
+            val pendingComp = paired.firstOrNull { it.macId == pending }
+            if (pendingComp != null) {
+                val waitForSuoPrefix = pendingComp.platformHint == "macOS" &&
+                    (System.currentTimeMillis() - pendingPairingStartedAtMs) < 4_000L
+                if (!waitForSuoPrefix) {
+                    return pending
+                }
+            }
         }
-        // 4. Name match or first unpaired-address disconnected computer
+        // 4. Name match or first unpaired-address disconnected computer.
+        // macOS always broadcasts "Suo-XXXX", so when multiple computers are paired, prefer non-macOS entries here.
         if (advName.isNotBlank()) {
-            paired.firstOrNull { it.macName.equals(advName, ignoreCase = true) }?.let { return it.macId }
+            paired.firstOrNull {
+                it.macName.equals(advName, ignoreCase = true) && !isBlacklisted(it.macId)
+            }?.let { return it.macId }
         }
-        return paired.firstOrNull { it.deviceAddress == null && sessionsByMacId[it.macId]?.isConnected != true }?.macId
+        val unboundDisconnected = paired.filter {
+            it.deviceAddress == null && !isBlacklisted(it.macId) && sessionsByMacId[it.macId]?.isConnected != true
+        }
+        if (paired.size > 1) {
+            unboundDisconnected.firstOrNull { it.platformHint != "macOS" }?.let { return it.macId }
+        }
+        return unboundDisconnected.firstOrNull()?.macId
     }
 
     @SuppressLint("MissingPermission")
@@ -505,28 +563,24 @@ class MultiComputerBleManager(context: Context) {
                     session.emptyServiceRetries = 0
                     session.isSubscribed = false
                     session.servicesDiscovered = false
-                    updateLive(session.macId) { it.copy(isConnected = true, statusMessage = "已连接 ${comp?.macName ?: "电脑"}，协商加密通道...") }
-
-                    // Persist learned BLE address for fast Windows reconnection
-                    if (comp != null && !comp.deviceAddress.equals(session.deviceAddress, ignoreCase = true)) {
-                        val updatedList = store.upsert(comp.copy(deviceAddress = session.deviceAddress))
-                        _uiState.update { it.copy(pairedComputers = updatedList) }
-                    }
+                    session.servicesDiscoveryRequested = false
+                    session.identityVerified = false
+                    updateLive(session.macId) { it.copy(statusMessage = "已发现 ${comp?.macName ?: "电脑"}，正在核验电脑身份...") }
 
                     // Request MTU 185 so 56-88B HMAC responses never truncate at Android's 20B default!
                     val mtuRequested = try { gatt.requestMtu(185) } catch (_: Exception) { false }
                     if (!mtuRequested) {
+                        session.servicesDiscoveryRequested = true
                         gatt.discoverServices()
                     } else {
                         mainHandler.postDelayed({
-                            if (session.isConnected && !session.servicesDiscovered && sessionsByMacId[session.macId] === session) {
+                            if (session.isConnected && !session.servicesDiscovered && !session.servicesDiscoveryRequested &&
+                                sessionsByMacId[session.macId] === session
+                            ) {
+                                session.servicesDiscoveryRequested = true
                                 try { gatt.discoverServices() } catch (_: Exception) {}
                             }
                         }, 1500L)
-                    }
-
-                    if (_uiState.value.pairedComputers.all { sessionsByMacId[it.macId]?.isConnected == true }) {
-                        stopScanning()
                     }
                 } else {
                     val label = comp?.macName ?: "电脑"
@@ -541,7 +595,10 @@ class MultiComputerBleManager(context: Context) {
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             mainHandler.post {
-                if (sessionsByMacId[session.macId] !== session || !session.isConnected || session.servicesDiscovered) return@post
+                if (sessionsByMacId[session.macId] !== session || !session.isConnected ||
+                    session.servicesDiscovered || session.servicesDiscoveryRequested
+                ) return@post
+                session.servicesDiscoveryRequested = true
                 try { gatt.discoverServices() } catch (_: Exception) {}
             }
         }
@@ -555,6 +612,7 @@ class MultiComputerBleManager(context: Context) {
                 session.opQueue.clear()
                 session.opInFlight = false
                 session.servicesDiscovered = false
+                session.servicesDiscoveryRequested = false
                 session.isSubscribed = false
                 session.challengeChar = null
                 session.responseChar = null
@@ -610,15 +668,16 @@ class MultiComputerBleManager(context: Context) {
                 session.emptyServiceRetries = 0
                 session.connectedAtMs = System.currentTimeMillis()
                 session.didProbeSilence = false
+                session.identityVerified = false
                 session.challengeChar = chChar
                 session.responseChar = respChar
                 session.statusChar = stChar
 
-                enqueueEnableNotification(session, gatt, chChar)
-                enqueueOp(session) { gatt.readCharacteristic(chChar) }
                 if (stChar != null) {
-                    enqueueEnableNotification(session, gatt, stChar)
+                    // Read StatusChar FIRST to verify exact remote computer identity before subscribing or signing
                     enqueueOp(session) { gatt.readCharacteristic(stChar) }
+                } else {
+                    activateVerifiedSession(session, gatt, remoteMacId = null)
                 }
             }
         }
@@ -649,6 +708,9 @@ class MultiComputerBleManager(context: Context) {
                 completeOp(session)
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     handleCharacteristicValue(session, characteristic.uuid, value)
+                } else if (characteristic.uuid == SuoGattConstants.STATUS_CHAR_UUID && !session.identityVerified) {
+                    val comp = _uiState.value.pairedComputers.firstOrNull { it.macId == session.macId }
+                    recoverStaleSession(session, "身份校验读取失败，正在重试连接 ${comp?.macName ?: "电脑"}...")
                 }
             }
         }
@@ -665,6 +727,9 @@ class MultiComputerBleManager(context: Context) {
                 completeOp(session)
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     handleCharacteristicValue(session, characteristic.uuid, bytes)
+                } else if (characteristic.uuid == SuoGattConstants.STATUS_CHAR_UUID && !session.identityVerified) {
+                    val comp = _uiState.value.pairedComputers.firstOrNull { it.macId == session.macId }
+                    recoverStaleSession(session, "身份校验读取失败，正在重试连接 ${comp?.macName ?: "电脑"}...")
                 }
             }
         }
@@ -767,11 +832,73 @@ class MultiComputerBleManager(context: Context) {
     }
 
     @SuppressLint("MissingPermission")
+    private fun activateVerifiedSession(session: DeviceSession, gatt: BluetoothGatt, remoteMacId: String?) {
+        if (session.identityVerified) return
+        session.identityVerified = true
+        val addrKey = session.deviceAddress.uppercase()
+        if (!remoteMacId.isNullOrBlank()) {
+            knownMacIdByAddress[addrKey] = session.macId
+        }
+
+        val comp = _uiState.value.pairedComputers.firstOrNull { it.macId == session.macId }
+        if (comp != null && !comp.deviceAddress.equals(session.deviceAddress, ignoreCase = true)) {
+            val updatedList = store.upsert(comp.copy(deviceAddress = session.deviceAddress))
+            _uiState.update { it.copy(pairedComputers = updatedList) }
+        }
+
+        updateLive(session.macId) { it.copy(isConnected = true, statusMessage = "已核验 ${comp?.macName ?: "电脑"}，正在建立加密心跳...") }
+
+        session.challengeChar?.let { chChar ->
+            enqueueEnableNotification(session, gatt, chChar)
+            enqueueOp(session) { gatt.readCharacteristic(chChar) }
+        }
+        session.statusChar?.let { stChar ->
+            enqueueEnableNotification(session, gatt, stChar)
+        }
+
+        val allVerified = _uiState.value.pairedComputers.all {
+            val s = sessionsByMacId[it.macId]
+            s?.isConnected == true && s.identityVerified
+        }
+        if (allVerified) {
+            stopScanning()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
     private fun handleCharacteristicValue(session: DeviceSession, charUuid: UUID, data: ByteArray) {
         if (sessionsByMacId[session.macId] !== session) return
+        val gatt = session.gatt ?: return
         if (charUuid == SuoGattConstants.STATUS_CHAR_UUID) {
-            val locked = data.firstOrNull() == 0x01.toByte()
-            updateLive(session.macId) { it.copy(isLocked = locked) }
+            val parsed = StatusPayload.decode(data) ?: return
+            val remoteId = parsed.remoteMacId
+            if (!remoteId.isNullOrBlank()) {
+                val addrKey = session.deviceAddress.uppercase()
+                knownMacIdByAddress[addrKey] = remoteId
+                if (!remoteId.equals(session.macId, ignoreCase = true)) {
+                    // Connected to a different OpenSesame computer (e.g. nearby Windows PC instead of MacBook)!
+                    wrongAddressesByMacId.getOrPut(session.macId) { mutableSetOf() }.add(addrKey)
+                    val comp = _uiState.value.pairedComputers.firstOrNull { it.macId == session.macId }
+                    if (comp != null && comp.deviceAddress.equals(session.deviceAddress, ignoreCase = true)) {
+                        val updatedList = store.upsert(comp.copy(deviceAddress = null))
+                        _uiState.update { it.copy(pairedComputers = updatedList) }
+                    }
+                    disconnectSession(session.macId)
+                    updateLive(session.macId) {
+                        it.copy(
+                            isConnected = false,
+                            statusMessage = "跳过附近其他电脑，继续搜索 ${comp?.macName ?: "目标电脑"}..."
+                        )
+                    }
+                    stopScanning()
+                    mainHandler.postDelayed({ ensureConnectionsAndScan() }, 350L)
+                    return
+                }
+            }
+            updateLive(session.macId) { it.copy(isLocked = parsed.isScreenLocked) }
+            if (!session.identityVerified) {
+                activateVerifiedSession(session, gatt, remoteId)
+            }
             return
         }
         if (charUuid == SuoGattConstants.CHALLENGE_CHAR_UUID) {
@@ -780,7 +907,6 @@ class MultiComputerBleManager(context: Context) {
             session.lastChallengeAtMs = System.currentTimeMillis()
             session.didProbeSilence = false
             updateLive(session.macId) { it.copy(isConnected = true, isLocked = challenge.isScreenLocked) }
-            val gatt = session.gatt ?: return
             enqueueOp(session) { gatt.readRemoteRssi() }
         }
     }

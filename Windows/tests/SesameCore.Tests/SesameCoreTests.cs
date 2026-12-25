@@ -213,4 +213,45 @@ public sealed class SesameCoreTests
         Assert.False(AppUpdateConstants.IsTrustedDownloadUrl("http://github.com/fake.zip"));
         Assert.False(AppUpdateConstants.IsTrustedDownloadUrl("https://evil.com/fake.zip"));
     }
+
+    [Fact]
+    public void CentralAuthorizationTracker_IsolatesRevokedPhoneAndPreservesDisconnectLock()
+    {
+        var tracker = new CentralAuthorizationTracker();
+        var t0 = DateTimeOffset.FromUnixTimeSeconds(50_000);
+        const string oldPhone = "BLE-OLD-IPHONE";
+        const string newPhone = "BLE-NEW-XIAOMI";
+        var both = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { oldPhone, newPhone };
+
+        tracker.RecordVerified(newPhone, t0, both, isNewPairing: true);
+        Assert.Equal([newPhone], tracker.ChallengeTargetIds(both, isPairingActive: false).ToArray());
+        Assert.True(tracker.ShouldRejectUnauthorizedRead(oldPhone, isPairingActive: false));
+        Assert.False(tracker.ShouldReportFailure(
+            ResponseVerificationFailure.InvalidSignature, oldPhone, t0.AddSeconds(1), both, isPairingActive: false));
+        Assert.Equal(1, tracker.IgnoredUnauthorizedCount);
+
+        var onlyOld = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { oldPhone };
+        Assert.False(tracker.IsEffectivelyConnected(onlyOld, isPairingActive: false));
+        Assert.False(tracker.ShouldReportFailure(
+            ResponseVerificationFailure.InvalidSignature, oldPhone, t0.AddSeconds(30), onlyOld, isPairingActive: false));
+
+        tracker.ResetForPairingOrRetry();
+        Assert.True(tracker.IsEffectivelyConnected(onlyOld, isPairingActive: true));
+
+        tracker.ResetForSecretChange();
+        Assert.True(tracker.ShouldReportFailure(
+            ResponseVerificationFailure.InvalidSignature, newPhone, t0.AddSeconds(40),
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { newPhone }, isPairingActive: false));
+
+        var encodedStatus = StatusPayload.Encode(isScreenLocked: true, deviceId: "WIN-UUID-7788");
+        var parsedFull = StatusPayload.Decode(encodedStatus);
+        Assert.NotNull(parsedFull);
+        Assert.True(parsedFull!.Value.IsScreenLocked);
+        Assert.Equal("WIN-UUID-7788", parsedFull.Value.DeviceId);
+
+        var parsedLegacy = StatusPayload.Decode([0x00]);
+        Assert.NotNull(parsedLegacy);
+        Assert.False(parsedLegacy!.Value.IsScreenLocked);
+        Assert.Null(parsedLegacy.Value.DeviceId);
+    }
 }

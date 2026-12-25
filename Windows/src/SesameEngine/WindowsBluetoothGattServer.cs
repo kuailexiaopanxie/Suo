@@ -35,6 +35,9 @@ public sealed class WindowsBluetoothGattServer : IDisposable
 
     private uint _challengeSequence = 1;
     private readonly List<(ChallengePacket Packet, DateTimeOffset IssuedAt)> _recentChallenges = new();
+    private readonly Dictionary<string, HashSet<uint>> _consumedSequencesByCentral = new(StringComparer.OrdinalIgnoreCase);
+    private readonly CentralAuthorizationTracker _authTracker = new();
+    private readonly HashSet<string> _knownSubscribedIds = new(StringComparer.OrdinalIgnoreCase);
     private ChallengePacket? _latestChallenge;
 
     private bool _isHighFrequencyMode;
@@ -48,6 +51,8 @@ public sealed class WindowsBluetoothGattServer : IDisposable
     private bool _serviceRegistered;
     private bool _isAdvertising;
     private int _subscribedCentralCount;
+    private int _rejectedCentralCount;
+    private bool _reportedCompanionConnected;
 
     private DateTimeOffset? _lastChallengeSentAt;
     private DateTimeOffset? _lastVerifiedResponseAt;
@@ -72,12 +77,24 @@ public sealed class WindowsBluetoothGattServer : IDisposable
 
     public async Task ConfigureAsync(string deviceId, byte[]? sharedSecret, bool enabled)
     {
+        bool? connectionChangedTo = null;
         lock (_gate)
         {
+            var nextSecret = sharedSecret is { Length: 32 } ? (byte[])sharedSecret.Clone() : null;
+            bool secretChanged = !SecretsEqual(_activeSecret, nextSecret);
             _deviceId = deviceId;
-            _activeSecret = sharedSecret is { Length: 32 } ? (byte[])sharedSecret.Clone() : null;
+            _activeSecret = nextSecret;
             _isEnabled = enabled;
+            if (secretChanged)
+            {
+                _authTracker.ResetForSecretChange();
+                _consumedSequencesByCentral.Clear();
+                _lastAuthFailure = null;
+                _lastAuthFailureAt = null;
+                connectionChangedTo = SyncConnectionStateLocked();
+            }
         }
+        if (connectionChangedTo is bool conn) CompanionConnectionChanged?.Invoke(conn);
 
         await RefreshAdapterHealthAsync();
 
@@ -150,13 +167,14 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         _bluetoothPoweredOn = sender.State == RadioState.On;
         if (!_bluetoothPoweredOn)
         {
+            bool? connChange;
             lock (_gate)
             {
-                _subscribedCentralCount = 0;
-                _awaitingResponseSinceLastChallenge = false;
-                _consecutiveTimeouts = 0;
+                _knownSubscribedIds.Clear();
+                _consumedSequencesByCentral.Clear();
+                connChange = SyncConnectionStateLocked();
             }
-            CompanionConnectionChanged?.Invoke(false);
+            if (connChange is bool c) CompanionConnectionChanged?.Invoke(c);
             BluetoothHealthChanged?.Invoke(BluetoothHealthReason.PoweredOff);
             StopAdvertisingAndTimers();
         }
@@ -210,14 +228,18 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         var payload = new QrPairingPayload(deviceId, pcName, freshSecret, validForSeconds: 180, now: now);
         var qrString = payload.EncodeQrString();
 
+        bool? connChange;
         lock (_gate)
         {
             _deviceId = deviceId;
             _isEnabled = true;
             _pendingPairingSecret = freshSecret;
             _pendingPairingExpiresAt = expiresAt;
+            _authTracker.ResetForPairingOrRetry();
             _isHighFrequencyMode = true;
+            connChange = SyncConnectionStateLocked();
         }
+        if (connChange is bool c) CompanionConnectionChanged?.Invoke(c);
 
         await EnsureServiceAndAdvertisingAsync();
         RescheduleChallengeTimer();
@@ -227,11 +249,14 @@ public sealed class WindowsBluetoothGattServer : IDisposable
 
     public void CancelQrPairing()
     {
+        bool? connChange;
         lock (_gate)
         {
             _pendingPairingSecret = null;
             _pendingPairingExpiresAt = null;
+            connChange = SyncConnectionStateLocked();
         }
+        if (connChange is bool c) CompanionConnectionChanged?.Invoke(c);
         PairingStateChanged?.Invoke(PairingUiPhase.Idle, "", null, "");
         RescheduleChallengeTimer();
         EmitDiagnostics();
@@ -249,11 +274,15 @@ public sealed class WindowsBluetoothGattServer : IDisposable
 
     public async Task RetryConnectionAsync()
     {
+        bool? connChange;
         lock (_gate)
         {
             _consecutiveTimeouts = 0;
             _awaitingResponseSinceLastChallenge = false;
+            _authTracker.ResetForPairingOrRetry();
+            connChange = SyncConnectionStateLocked();
         }
+        if (connChange is bool c) CompanionConnectionChanged?.Invoke(c);
         await RefreshAdapterHealthAsync();
         if (_isEnabled && _bluetoothAvailable && _bluetoothPoweredOn && _peripheralRoleSupported)
         {
@@ -261,6 +290,67 @@ public sealed class WindowsBluetoothGattServer : IDisposable
             await BroadcastFreshChallengeAsync();
         }
         EmitDiagnostics();
+    }
+
+    private static bool SecretsEqual(byte[]? a, byte[]? b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a is null || b is null || a.Length != b.Length) return false;
+        return a.AsSpan().SequenceEqual(b);
+    }
+
+    private static string GetSessionDeviceId(GattSession? session)
+    {
+        try
+        {
+            var id = session?.DeviceId?.Id;
+            return string.IsNullOrWhiteSpace(id) ? "unknown-session" : id;
+        }
+        catch
+        {
+            return "unknown-session";
+        }
+    }
+
+    private bool? SyncConnectionStateLocked()
+    {
+        bool isPairing = _pendingPairingSecret is not null;
+        var targets = _authTracker.ChallengeTargetIds(_knownSubscribedIds, isPairing);
+        _subscribedCentralCount = targets.Count;
+        _rejectedCentralCount = _authTracker.ActiveRejectedCount(_knownSubscribedIds);
+
+        bool nowConnected = targets.Count > 0;
+        if (_reportedCompanionConnected == nowConnected) return null;
+
+        _reportedCompanionConnected = nowConnected;
+        if (!nowConnected)
+        {
+            _awaitingResponseSinceLastChallenge = false;
+            _consecutiveTimeouts = 0;
+        }
+        else
+        {
+            _consecutiveTimeouts = 0;
+        }
+        return nowConnected;
+    }
+
+    private void PruneRecentChallengesLocked(DateTimeOffset now)
+    {
+        _recentChallenges.RemoveAll(c => (now - c.IssuedAt).TotalSeconds > 12.0);
+        if (_recentChallenges.Count > 6)
+        {
+            _recentChallenges.RemoveRange(0, _recentChallenges.Count - 6);
+        }
+        var activeSeqs = new HashSet<uint>(_recentChallenges.Select(c => c.Packet.Sequence));
+        foreach (var key in _consumedSequencesByCentral.Keys.ToList())
+        {
+            _consumedSequencesByCentral[key].IntersectWith(activeSeqs);
+            if (_consumedSequencesByCentral[key].Count == 0)
+            {
+                _consumedSequencesByCentral.Remove(key);
+            }
+        }
     }
 
     private async Task EnsureServiceAndAdvertisingAsync()
@@ -365,34 +455,63 @@ public sealed class WindowsBluetoothGattServer : IDisposable
 
     private void OnChallengeSubscribedClientsChanged(GattLocalCharacteristic sender, object args)
     {
-        int count = sender.SubscribedClients.Count;
-        bool connectedChanged;
-        bool nowConnected = count > 0;
+        var clients = sender.SubscribedClients.ToList();
+        var currentIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var newlyJoined = new List<(string DeviceId, GattSubscribedClient Client)>();
+        bool? connChange;
+        bool shouldBroadcast = false;
+        var probeClients = new List<GattSubscribedClient>();
+
         lock (_gate)
         {
-            bool wasConnected = _subscribedCentralCount > 0;
-            _subscribedCentralCount = count;
-            connectedChanged = wasConnected != nowConnected;
-            if (!nowConnected)
+            foreach (var client in clients)
             {
-                _awaitingResponseSinceLastChallenge = false;
-                _consecutiveTimeouts = 0;
+                var id = GetSessionDeviceId(client.Session);
+                currentIds.Add(id);
+                if (!_knownSubscribedIds.Contains(id))
+                {
+                    newlyJoined.Add((id, client));
+                }
             }
-            else if (connectedChanged)
+
+            foreach (var stale in _knownSubscribedIds.Where(id => !currentIds.Contains(id)).ToList())
             {
-                _consecutiveTimeouts = 0;
+                _consumedSequencesByCentral.Remove(stale);
+            }
+            _knownSubscribedIds.Clear();
+            foreach (var id in currentIds) _knownSubscribedIds.Add(id);
+
+            connChange = SyncConnectionStateLocked();
+            bool isPairing = _pendingPairingSecret is not null;
+            var activeTargets = _authTracker.ChallengeTargetIds(_knownSubscribedIds, isPairing);
+
+            foreach (var (id, client) in newlyJoined)
+            {
+                if (!isPairing && _authTracker.IsRejected(id)) continue;
+                if (activeTargets.Contains(id))
+                {
+                    shouldBroadcast = true;
+                }
+                else
+                {
+                    probeClients.Add(client);
+                }
             }
         }
 
-        if (connectedChanged)
+        if (connChange is bool c)
         {
-            CompanionConnectionChanged?.Invoke(nowConnected);
+            CompanionConnectionChanged?.Invoke(c);
         }
 
-        if (nowConnected)
+        if (shouldBroadcast)
         {
             _ = BroadcastFreshChallengeAsync();
             _ = PushLockStatusNotificationAsync();
+        }
+        foreach (var probe in probeClients)
+        {
+            _ = SendTargetedProbeChallengeAsync(probe);
         }
         EmitDiagnostics();
     }
@@ -404,19 +523,36 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         {
             var req = await args.GetRequestAsync();
             if (req is null) return;
+            var clientId = GetSessionDeviceId(args.Session);
 
-            byte[] encoded;
+            byte[]? encoded = null;
+            bool rejectRead;
             lock (_gate)
             {
-                if (_latestChallenge is null)
+                rejectRead = _authTracker.ShouldRejectUnauthorizedRead(clientId, _pendingPairingSecret is not null);
+                if (!rejectRead)
                 {
+                    // Always mint a fresh unconsumed challenge on explicit GATT Read so on-demand
+                    // phone commands (Remote Lock / Biometric Unlock) never collide with a consumed heartbeat sequence.
+                    var now = DateTimeOffset.UtcNow;
                     _challengeSequence++;
-                    _latestChallenge = new ChallengePacket(ChallengeFlags.None, _challengeSequence);
-                    _recentChallenges.Add((_latestChallenge, DateTimeOffset.UtcNow));
+                    var flags = ChallengeFlags.None;
+                    if (_isScreenLocked) flags |= ChallengeFlags.ScreenLocked;
+                    if (_isHighFrequencyMode) flags |= ChallengeFlags.HighFrequencyMode;
+                    if (_pendingPairingSecret is not null) flags |= ChallengeFlags.PairingHandshake;
+                    var pkt = new ChallengePacket(flags, _challengeSequence);
+                    _latestChallenge = pkt;
+                    _recentChallenges.Add((pkt, now));
+                    PruneRecentChallengesLocked(now);
+                    encoded = pkt.Encode();
                 }
-                encoded = _latestChallenge.Encode();
             }
-            req.RespondWithValue(encoded.AsBuffer());
+            if (rejectRead)
+            {
+                req.RespondWithProtocolError(GattProtocolError.InsufficientAuthorization);
+                return;
+            }
+            req.RespondWithValue(encoded!.AsBuffer());
         }
         catch { }
     }
@@ -428,9 +564,9 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         {
             var req = await args.GetRequestAsync();
             if (req is null) return;
-            byte statusByte;
-            lock (_gate) statusByte = _isScreenLocked ? (byte)0x01 : (byte)0x00;
-            req.RespondWithValue(new[] { statusByte }.AsBuffer());
+            byte[] payload;
+            lock (_gate) payload = StatusPayload.Encode(_isScreenLocked, _deviceId);
+            req.RespondWithValue(payload.AsBuffer());
         }
         catch { }
     }
@@ -446,7 +582,8 @@ public sealed class WindowsBluetoothGattServer : IDisposable
             var bytes = new byte[reader.UnconsumedBufferLength];
             reader.ReadBytes(bytes);
 
-            HandleIncomingSignedResponse(bytes);
+            var clientId = GetSessionDeviceId(args.Session);
+            HandleIncomingSignedResponse(bytes, clientId);
 
             if (req.Option == GattWriteOption.WriteWithResponse)
             {
@@ -507,6 +644,9 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         byte[]? encoded = null;
         bool expiredPairing = false;
         bool shouldEmitDiag = false;
+        bool isPairing = false;
+        HashSet<string>? targetIds = null;
+        bool? connChange = null;
 
         lock (_gate)
         {
@@ -518,54 +658,73 @@ public sealed class WindowsBluetoothGattServer : IDisposable
                 _pendingPairingSecret = null;
                 _pendingPairingExpiresAt = null;
                 expiredPairing = true;
+                connChange = SyncConnectionStateLocked();
             }
 
-            if (chChar is null || _subscribedCentralCount <= 0)
+            isPairing = _pendingPairingSecret is not null;
+            targetIds = _authTracker.ChallengeTargetIds(_knownSubscribedIds, isPairing);
+
+            if (chChar is null || targetIds.Count == 0)
             {
-                if (expiredPairing)
-                    PairingStateChanged?.Invoke(PairingUiPhase.Failed, "", null, "二维码已过期，请重新生成");
-                return;
+                chChar = null;
             }
-
-            if (_awaitingResponseSinceLastChallenge &&
-                _lastChallengeSentAt is DateTimeOffset lastSent &&
-                (now - lastSent).TotalSeconds >= 1.8)
+            else
             {
-                _consecutiveTimeouts = Math.Min(999, _consecutiveTimeouts + 1);
+                if (_awaitingResponseSinceLastChallenge &&
+                    _lastChallengeSentAt is DateTimeOffset lastSent &&
+                    (now - lastSent).TotalSeconds >= 1.8)
+                {
+                    _consecutiveTimeouts = Math.Min(999, _consecutiveTimeouts + 1);
+                }
+
+                _challengeSequence++;
+                var flags = ChallengeFlags.None;
+                if (_isScreenLocked) flags |= ChallengeFlags.ScreenLocked;
+                if (_isHighFrequencyMode) flags |= ChallengeFlags.HighFrequencyMode;
+                if (isPairing) flags |= ChallengeFlags.PairingHandshake;
+
+                var packet = new ChallengePacket(flags, _challengeSequence);
+                _latestChallenge = packet;
+                _lastChallengeSentAt = now;
+                _awaitingResponseSinceLastChallenge = true;
+
+                _recentChallenges.Add((packet, now));
+                PruneRecentChallengesLocked(now);
+
+                encoded = packet.Encode();
+                shouldEmitDiag = _consecutiveTimeouts > 0 || _lastVerifiedResponseAt is null;
             }
-
-            _challengeSequence++;
-            var flags = ChallengeFlags.None;
-            if (_isScreenLocked) flags |= ChallengeFlags.ScreenLocked;
-            if (_isHighFrequencyMode) flags |= ChallengeFlags.HighFrequencyMode;
-            if (_pendingPairingSecret is not null) flags |= ChallengeFlags.PairingHandshake;
-
-            var packet = new ChallengePacket(flags, _challengeSequence);
-            _latestChallenge = packet;
-            _lastChallengeSentAt = now;
-            _awaitingResponseSinceLastChallenge = true;
-
-            _recentChallenges.Add((packet, now));
-            _recentChallenges.RemoveAll(c => (now - c.IssuedAt).TotalSeconds > 12.0);
-            if (_recentChallenges.Count > 4)
-            {
-                _recentChallenges.RemoveRange(0, _recentChallenges.Count - 4);
-            }
-
-            encoded = packet.Encode();
-            shouldEmitDiag = _consecutiveTimeouts > 0 || _lastVerifiedResponseAt is null;
         }
+
+        if (connChange is bool c) CompanionConnectionChanged?.Invoke(c);
 
         if (expiredPairing)
         {
             PairingStateChanged?.Invoke(PairingUiPhase.Failed, "", null, "二维码已过期，请重新生成");
         }
 
+        if (chChar is null || encoded is null) return;
+
         if (chChar is not null && encoded is not null)
         {
             try
             {
-                await chChar.NotifyValueAsync(encoded.AsBuffer());
+                if (isPairing)
+                {
+                    await chChar.NotifyValueAsync(encoded.AsBuffer());
+                }
+                else
+                {
+                    var buffer = encoded.AsBuffer();
+                    foreach (var client in chChar.SubscribedClients.ToList())
+                    {
+                        var id = GetSessionDeviceId(client.Session);
+                        if (targetIds!.Contains(id))
+                        {
+                            await chChar.NotifyValueAsync(buffer, client);
+                        }
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -578,36 +737,87 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         if (shouldEmitDiag) EmitDiagnostics();
     }
 
-    private async Task PushLockStatusNotificationAsync()
+    private async Task SendTargetedProbeChallengeAsync(GattSubscribedClient client)
     {
-        GattLocalCharacteristic? stChar;
-        byte statusByte;
+        GattLocalCharacteristic? chChar;
+        byte[] encoded;
         lock (_gate)
         {
-            stChar = _statusChar;
-            statusByte = _isScreenLocked ? (byte)0x01 : (byte)0x00;
-            if (stChar is null || _subscribedCentralCount <= 0) return;
+            chChar = _challengeChar;
+            if (chChar is null) return;
+            _challengeSequence++;
+            var flags = ChallengeFlags.None;
+            if (_isScreenLocked) flags |= ChallengeFlags.ScreenLocked;
+            if (_isHighFrequencyMode) flags |= ChallengeFlags.HighFrequencyMode;
+            if (_pendingPairingSecret is not null) flags |= ChallengeFlags.PairingHandshake;
+            var packet = new ChallengePacket(flags, _challengeSequence);
+            var now = DateTimeOffset.UtcNow;
+            _recentChallenges.Add((packet, now));
+            PruneRecentChallengesLocked(now);
+            encoded = packet.Encode();
         }
-
         try
         {
-            await stChar.NotifyValueAsync(new[] { statusByte }.AsBuffer());
+            await chChar.NotifyValueAsync(encoded.AsBuffer(), client);
         }
         catch { }
     }
 
-    private void HandleIncomingSignedResponse(byte[] data)
+    private async Task PushLockStatusNotificationAsync()
+    {
+        GattLocalCharacteristic? stChar;
+        byte statusByte;
+        HashSet<string> targetIds;
+        bool isPairing;
+        lock (_gate)
+        {
+            stChar = _statusChar;
+            statusByte = _isScreenLocked ? (byte)0x01 : (byte)0x00;
+            isPairing = _pendingPairingSecret is not null;
+            targetIds = _authTracker.ChallengeTargetIds(_knownSubscribedIds, isPairing);
+            if (stChar is null || targetIds.Count == 0) return;
+        }
+
+        try
+        {
+            var buf = new[] { statusByte }.AsBuffer();
+            if (isPairing)
+            {
+                await stChar.NotifyValueAsync(buf);
+            }
+            else
+            {
+                foreach (var client in stChar.SubscribedClients.ToList())
+                {
+                    if (targetIds.Contains(GetSessionDeviceId(client.Session)))
+                    {
+                        await stChar.NotifyValueAsync(buf, client);
+                    }
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void HandleIncomingSignedResponse(byte[] data, string clientId)
     {
         var now = DateTimeOffset.UtcNow;
         VerifiedResponse? verified = null;
         byte[]? newlyPairedSecret = null;
         string? newlyPairedPhoneName = null;
+        bool? connChange = null;
 
         lock (_gate)
         {
-            var validChallenges = _recentChallenges.Select(c => c.Packet).ToList();
+            _consumedSequencesByCentral.TryGetValue(clientId, out var consumed);
+            var validChallenges = _recentChallenges
+                .Select(c => c.Packet)
+                .Where(p => consumed is null || !consumed.Contains(p.Sequence))
+                .ToList();
+            bool isPairingActive = _pendingPairingSecret is not null;
 
             // 1. Check pending QR pairing secret first
+            ResponseVerificationFailure? pendingFailure = null;
             if (_pendingPairingSecret is byte[] pendingSecret &&
                 _pendingPairingExpiresAt is DateTimeOffset exp &&
                 now <= exp)
@@ -615,10 +825,12 @@ public sealed class WindowsBluetoothGattServer : IDisposable
                 var pairCheck = SuoCryptoAuth.VerifyResponseDetailed(data, validChallenges, _deviceId, pendingSecret);
                 if (pairCheck.IsSuccess && pairCheck.Verified is VerifiedResponse v)
                 {
-                    _recentChallenges.RemoveAll(c => c.Packet.Sequence == v.Sequence);
+                    ConsumeChallengeLocked(clientId, v.Sequence);
                     _activeSecret = pendingSecret;
                     _pendingPairingSecret = null;
                     _pendingPairingExpiresAt = null;
+                    _authTracker.RecordVerified(clientId, now, _knownSubscribedIds, isNewPairing: true);
+                    connChange = SyncConnectionStateLocked();
                     _lastAuthFailure = null;
                     _lastAuthFailureAt = null;
                     _lastCommunicationError = null;
@@ -630,33 +842,64 @@ public sealed class WindowsBluetoothGattServer : IDisposable
                     newlyPairedSecret = (byte[])pendingSecret.Clone();
                     newlyPairedPhoneName = string.IsNullOrWhiteSpace(v.PhoneName) ? "手机" : v.PhoneName;
                 }
+                else if (pairCheck.Failure is ResponseVerificationFailure pf)
+                {
+                    pendingFailure = pf;
+                }
             }
 
             // 2. Verify against established 32-byte shared secret
             if (verified is null)
             {
-                if (_activeSecret is null) return;
-
-                var check = SuoCryptoAuth.VerifyResponseDetailed(data, validChallenges, _deviceId, _activeSecret);
-                if (check.IsSuccess && check.Verified is VerifiedResponse v)
+                if (_activeSecret is null)
                 {
-                    _recentChallenges.RemoveAll(c => c.Packet.Sequence == v.Sequence);
-                    _lastAuthFailure = null;
-                    _lastAuthFailureAt = null;
-                    _lastCommunicationError = null;
-                    _consecutiveTimeouts = 0;
-                    _awaitingResponseSinceLastChallenge = false;
-                    verified = v;
+                    if (pendingFailure is ResponseVerificationFailure pf)
+                    {
+                        _lastCommunicationError = $"配对握手未通过：{pf.TechnicalDescription()}";
+                        _lastCommunicationErrorAt = now;
+                    }
+                    else
+                    {
+                        return;
+                    }
                 }
-                else if (check.Failure is ResponseVerificationFailure fail)
+                else
                 {
-                    _lastAuthFailure = fail;
-                    _lastAuthFailureAt = now;
-                    _lastCommunicationError = fail.TechnicalDescription();
-                    _lastCommunicationErrorAt = now;
+                    var check = SuoCryptoAuth.VerifyResponseDetailed(data, validChallenges, _deviceId, _activeSecret);
+                    if (check.IsSuccess && check.Verified is VerifiedResponse v)
+                    {
+                        ConsumeChallengeLocked(clientId, v.Sequence);
+                        _authTracker.RecordVerified(clientId, now, _knownSubscribedIds, isNewPairing: false);
+                        connChange = SyncConnectionStateLocked();
+                        _lastAuthFailure = null;
+                        _lastAuthFailureAt = null;
+                        _lastCommunicationError = null;
+                        _consecutiveTimeouts = 0;
+                        _awaitingResponseSinceLastChallenge = false;
+                        verified = v;
+                    }
+                    else if (check.Failure is ResponseVerificationFailure fail)
+                    {
+                        bool shouldReport = _authTracker.ShouldReportFailure(
+                            fail,
+                            clientId,
+                            now,
+                            _knownSubscribedIds,
+                            isPairingActive);
+                        connChange = SyncConnectionStateLocked();
+                        if (shouldReport)
+                        {
+                            _lastAuthFailure = fail;
+                            _lastAuthFailureAt = now;
+                            _lastCommunicationError = fail.TechnicalDescription();
+                            _lastCommunicationErrorAt = now;
+                        }
+                    }
                 }
             }
         }
+
+        if (connChange is bool c) CompanionConnectionChanged?.Invoke(c);
 
         if (newlyPairedSecret is not null && newlyPairedPhoneName is not null)
         {
@@ -672,6 +915,16 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         }
 
         ProcessVerifiedHeartbeat(verified, now);
+    }
+
+    private void ConsumeChallengeLocked(string clientId, uint sequence)
+    {
+        if (!_consumedSequencesByCentral.TryGetValue(clientId, out var set))
+        {
+            set = new HashSet<uint>();
+            _consumedSequencesByCentral[clientId] = set;
+        }
+        set.Add(sequence);
     }
 
     private void ProcessVerifiedHeartbeat(VerifiedResponse verified, DateTimeOffset now)
@@ -724,6 +977,8 @@ public sealed class WindowsBluetoothGattServer : IDisposable
                 ServiceRegistered = _serviceRegistered,
                 IsAdvertising = _isAdvertising,
                 SubscribedCentralCount = _subscribedCentralCount,
+                RejectedCentralCount = _rejectedCentralCount,
+                IgnoredUnauthorizedCount = _authTracker.IgnoredUnauthorizedCount,
                 IsHighFrequencyMode = _isHighFrequencyMode,
                 ChallengeIntervalMs = _currentIntervalMs,
                 LastChallengeSentAt = _lastChallengeSentAt,

@@ -43,6 +43,7 @@ final class CompanionBLEClient: NSObject, ObservableObject {
     private var latestChallenges: [String: ChallengePacket] = [:]
     private var pendingFlagsByMacId: [String: ResponseFlags] = [:]
     private var pendingPairingMacId: String?
+    private var pendingPairingStartedAt: Date?
 
     // Connection health & auto-recovery tracking (handles desktop app restart while BLE ACL stays up)
     private var connectedAtByMacId: [String: Date] = [:]
@@ -50,6 +51,9 @@ final class CompanionBLEClient: NSObject, ObservableObject {
     private var lastChallengeReceivedAtByMacId: [String: Date] = [:]
     private var didProbeSilenceByMacId: [String: Bool] = [:]
     private var serviceRediscoverAttemptsByMacId: [String: Int] = [:]
+    private var identityVerifiedByMacId: [String: Bool] = [:]
+    private var knownRemoteMacIdByPeripheralUUID: [UUID: String] = [:]
+    private var wrongPeripheralsByMacId: [String: Set<UUID>] = [:]
     private var watchdogTimer: Timer?
 
     override init() {
@@ -113,13 +117,12 @@ final class CompanionBLEClient: NSObject, ObservableObject {
         let lowerName = payload.macName.lowercased()
         let hint = (lowerName.contains("mac") || lowerName.contains("book") || lowerName.contains("imac")) ? "macOS" : "Windows"
 
-        let existingUUID = pairedComputers.first(where: { $0.macId == payload.macId })?.peripheralUUIDString
         let credential = PairedComputerCredential(
             macId: payload.macId,
             macName: payload.macName,
             serviceUUID: payload.serviceUUID,
             secretBase64: payload.secretBase64,
-            peripheralUUIDString: existingUUID,
+            peripheralUUIDString: nil,
             platformHint: hint
         )
 
@@ -127,6 +130,8 @@ final class CompanionBLEClient: NSObject, ObservableObject {
             pairedComputers = try CompanionKeychain.shared.upsert(credential)
             selectedComputerId = credential.macId
             pendingPairingMacId = credential.macId
+            pendingPairingStartedAt = Date()
+            wrongPeripheralsByMacId.removeValue(forKey: credential.macId)
             var flags = pendingFlagsByMacId[credential.macId] ?? []
             flags.insert(.pairingConfirm)
             pendingFlagsByMacId[credential.macId] = flags
@@ -355,6 +360,7 @@ final class CompanionBLEClient: NSObject, ObservableObject {
         lastChallengeReceivedAtByMacId.removeValue(forKey: macId)
         didProbeSilenceByMacId.removeValue(forKey: macId)
         serviceRediscoverAttemptsByMacId.removeValue(forKey: macId)
+        identityVerifiedByMacId.removeValue(forKey: macId)
         updateLiveState(for: macId) { $0.isConnected = false }
     }
 
@@ -417,12 +423,24 @@ final class CompanionBLEClient: NSObject, ObservableObject {
     }
 
     private func resolveMacId(for peripheral: CBPeripheral, advertisementData: [String: Any]? = nil) -> String? {
+        // 0. Exact identity learned previously from StatusChar (immune to multi-PC collisions!)
+        if let verifiedRemoteId = knownRemoteMacIdByPeripheralUUID[peripheral.identifier] {
+            return pairedComputers.first(where: { $0.macId.caseInsensitiveCompare(verifiedRemoteId) == .orderedSame })?.macId
+        }
+
+        func isBlacklisted(_ macId: String) -> Bool {
+            wrongPeripheralsByMacId[macId]?.contains(peripheral.identifier) == true
+        }
+
         // 1. Direct active or persisted peripheral UUID match
         if let known = macIdByPeripheralUUID[peripheral.identifier],
+           !isBlacklisted(known),
            pairedComputers.contains(where: { $0.macId == known }) {
             return known
         }
-        if let bySavedUUID = pairedComputers.first(where: { $0.peripheralUUIDString == peripheral.identifier.uuidString }) {
+        if let bySavedUUID = pairedComputers.first(where: {
+            $0.peripheralUUIDString == peripheral.identifier.uuidString && !isBlacklisted($0.macId)
+        }) {
             return bySavedUUID.macId
         }
 
@@ -435,19 +453,35 @@ final class CompanionBLEClient: NSObject, ObservableObject {
             return nil
         }
 
-        // 3. Newly scanned pending computer (handles Windows GATT Server which omits custom "Suo-" local name)
+        // 3. Newly scanned pending computer (handles Windows GATT Server which omits custom "Suo-" local name).
+        // For macOS targets, hold off non-"Suo-" fallback for 4s so a nearby Windows PC cannot hijack MacBook QR pairing.
         if let pending = pendingPairingMacId,
-           pairedComputers.contains(where: { $0.macId == pending }),
+           !isBlacklisted(pending),
+           let pendingComp = pairedComputers.first(where: { $0.macId == pending }),
            peripheralsByMacId[pending]?.state != .connected {
-            return pending
+            let elapsed = pendingPairingStartedAt.map { Date().timeIntervalSince($0) } ?? 99.0
+            let waitForSuoPrefix = (pendingComp.platformHint == "macOS" && elapsed < 4.0)
+            if !waitForSuoPrefix {
+                return pending
+            }
         }
 
-        // 4. Fallback: match by PC Bluetooth name or any currently unbound disconnected computer
+        // 4. Fallback: match by PC Bluetooth name or any currently unbound disconnected computer.
+        // macOS always advertises "Suo-XXXX", so when multiple computers are paired, prefer non-macOS entries for non-"Suo-" ads.
         if !advName.isEmpty,
-           let byName = pairedComputers.first(where: { $0.macName.caseInsensitiveCompare(advName) == .orderedSame }) {
+           let byName = pairedComputers.first(where: {
+               $0.macName.caseInsensitiveCompare(advName) == .orderedSame && !isBlacklisted($0.macId)
+           }) {
             return byName.macId
         }
-        return pairedComputers.first(where: { $0.peripheralUUIDString == nil && peripheralsByMacId[$0.macId]?.state != .connected })?.macId
+        let unboundDisconnected = pairedComputers.filter {
+            $0.peripheralUUIDString == nil && !isBlacklisted($0.macId) && peripheralsByMacId[$0.macId]?.state != .connected
+        }
+        if pairedComputers.count > 1,
+           let nonMac = unboundDisconnected.first(where: { $0.platformHint != "macOS" }) {
+            return nonMac.macId
+        }
+        return unboundDisconnected.first?.macId
     }
 
     private func updateLiveState(for macId: String, mutate: (inout ComputerLiveState) -> Void) {
@@ -507,6 +541,20 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
                   let comp = self.pairedComputers.first(where: { $0.macId == macId }) else {
                 return
             }
+            let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
+            let isExplicitMacMatch = advName == "Suo-\(macId.prefix(4))"
+
+            // Prevent two different paired computer slots from connecting to the same BLE peripheral simultaneously
+            if let conflictingMacId = self.peripheralsByMacId.first(where: {
+                $0.key != macId && $0.value.identifier == peripheral.identifier
+            })?.key {
+                if isExplicitMacMatch {
+                    self.disconnect(macId: conflictingMacId)
+                } else {
+                    return
+                }
+            }
+
             if let existing = self.peripheralsByMacId[macId],
                existing.identifier == peripheral.identifier,
                existing.state == .connected || existing.state == .connecting {
@@ -532,28 +580,15 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
             self.lastChallengeReceivedAtByMacId.removeValue(forKey: macId)
             self.didProbeSilenceByMacId[macId] = false
             self.serviceRediscoverAttemptsByMacId[macId] = 0
+            self.identityVerifiedByMacId[macId] = false
             peripheral.delegate = self
-            self.updateLiveState(for: macId) { $0.isConnected = true }
-
-            if var comp = self.pairedComputers.first(where: { $0.macId == macId }),
-               comp.peripheralUUIDString != peripheral.identifier.uuidString {
-                comp.peripheralUUIDString = peripheral.identifier.uuidString
-                if let updated = try? CompanionKeychain.shared.upsert(comp) {
-                    self.pairedComputers = updated
-                }
-            }
+            self.updateLiveState(for: macId) { $0.statusMessage = "已发现设备，正在核验电脑身份..." }
 
             let svcUUID = CBUUID(
                 string: self.pairedComputers.first(where: { $0.macId == macId })?.serviceUUID
                     ?? SuoGATTConstants.serviceUUIDString
             )
             peripheral.discoverServices([svcUUID])
-
-            // Stop scanning only when EVERY paired computer is connected
-            let allConnected = self.pairedComputers.allSatisfy { self.peripheralsByMacId[$0.macId]?.state == .connected }
-            if allConnected {
-                central.stopScan()
-            }
         }
     }
 
@@ -703,20 +738,18 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
             }
             var foundChallenge = false
             var foundResponse = false
+            var foundStatus: CBCharacteristic?
             for ch in chars {
                 switch ch.uuid.uuidString.uppercased() {
                 case SuoGATTConstants.challengeCharUUIDString:
                     self.challengeChars[macId] = ch
                     foundChallenge = true
-                    peripheral.setNotifyValue(true, for: ch)
-                    peripheral.readValue(for: ch)
                 case SuoGATTConstants.responseCharUUIDString:
                     self.responseChars[macId] = ch
                     foundResponse = true
                 case SuoGATTConstants.statusCharUUIDString:
                     self.statusChars[macId] = ch
-                    peripheral.setNotifyValue(true, for: ch)
-                    peripheral.readValue(for: ch)
+                    foundStatus = ch
                 default:
                     break
                 }
@@ -725,8 +758,42 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
                 self.connectedAtByMacId[macId] = Date()
                 self.didProbeSilenceByMacId[macId] = false
                 self.serviceRediscoverAttemptsByMacId[macId] = 0
-                self.updateLiveState(for: macId) { $0.isConnected = true }
+                if let st = foundStatus {
+                    // Verify computer identity from StatusChar BEFORE subscribing & signing challenges!
+                    peripheral.readValue(for: st)
+                } else {
+                    self.activateVerifiedSession(for: macId, peripheral: peripheral)
+                }
             }
+        }
+    }
+
+    private func activateVerifiedSession(for macId: String, peripheral: CBPeripheral) {
+        guard identityVerifiedByMacId[macId] != true else { return }
+        identityVerifiedByMacId[macId] = true
+        updateLiveState(for: macId) { $0.isConnected = true }
+
+        if var comp = pairedComputers.first(where: { $0.macId == macId }),
+           comp.peripheralUUIDString != peripheral.identifier.uuidString {
+            comp.peripheralUUIDString = peripheral.identifier.uuidString
+            if let updated = try? CompanionKeychain.shared.upsert(comp) {
+                pairedComputers = updated
+            }
+        }
+
+        if let ch = challengeChars[macId] {
+            peripheral.setNotifyValue(true, for: ch)
+            peripheral.readValue(for: ch)
+        }
+        if let st = statusChars[macId] {
+            peripheral.setNotifyValue(true, for: st)
+        }
+
+        let allVerified = pairedComputers.allSatisfy {
+            peripheralsByMacId[$0.macId]?.state == .connected && identityVerifiedByMacId[$0.macId] == true
+        }
+        if allVerified {
+            centralManager.stopScan()
         }
     }
 
@@ -765,7 +832,32 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
         Task { @MainActor in
             guard let macId = self.macIdByPeripheralUUID[peripheral.identifier] else { return }
             if uuidStr == SuoGATTConstants.statusCharUUIDString {
-                self.updateLiveState(for: macId) { $0.isLocked = (data.first == 0x01) }
+                if let parsed = StatusPayload.decode(data) {
+                    if let remoteId = parsed.macID {
+                        self.knownRemoteMacIdByPeripheralUUID[peripheral.identifier] = remoteId
+                        if remoteId.caseInsensitiveCompare(macId) != .orderedSame {
+                            // Connected to a different OpenSesame computer on the same desk!
+                            self.wrongPeripheralsByMacId[macId, default: []].insert(peripheral.identifier)
+                            if var comp = self.pairedComputers.first(where: { $0.macId == macId }),
+                               comp.peripheralUUIDString == peripheral.identifier.uuidString {
+                                comp.peripheralUUIDString = nil
+                                if let updated = try? CompanionKeychain.shared.upsert(comp) {
+                                    self.pairedComputers = updated
+                                }
+                            }
+                            let targetName = self.pairedComputers.first(where: { $0.macId == macId })?.macName ?? "电脑"
+                            self.disconnect(macId: macId)
+                            self.updateLiveState(for: macId) {
+                                $0.isConnected = false
+                                $0.statusMessage = "跳过附近其他电脑，继续搜索 \(targetName)..."
+                            }
+                            self.ensureAllConnectionsAndScan()
+                            return
+                        }
+                    }
+                    self.updateLiveState(for: macId) { $0.isLocked = parsed.isScreenLocked }
+                    self.activateVerifiedSession(for: macId, peripheral: peripheral)
+                }
                 return
             }
 

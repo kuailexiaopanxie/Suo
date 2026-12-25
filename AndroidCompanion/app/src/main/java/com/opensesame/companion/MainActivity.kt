@@ -608,16 +608,18 @@ private fun PairedComputerCard(
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        StatusDot(color = if (live.isConnected) palette.green else palette.orange)
+                        val hasLiveHeartbeat = live.isConnected && live.lastHeartbeatMs != null
+                        StatusDot(color = if (hasLiveHeartbeat) palette.green else palette.orange)
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = when {
-                                live.isConnected && live.isLocked -> "已连接 · 电脑已锁屏"
-                                live.isConnected -> "已加密连接 · 守护中"
+                                hasLiveHeartbeat && live.isLocked -> "已连接 · 电脑已锁屏"
+                                hasLiveHeartbeat -> "已加密连接 · 守护中"
+                                live.isConnected -> "已连接 · 正在核验身份"
                                 else -> "等待靠近自动重连"
                             },
                             fontSize = 12.5.sp,
-                            color = if (live.isConnected) palette.green else palette.textSecondary
+                            color = if (hasLiveHeartbeat) palette.green else palette.textSecondary
                         )
                     }
                 }

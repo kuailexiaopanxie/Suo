@@ -1233,9 +1233,14 @@ struct SettingsAndCalibrationView: View {
         let btDesc: String = {
             switch coordinator.bluetoothState {
             case .poweredOn:
-                return coordinator.isCompanionConnected
-                    ? "Connected（订阅 \(diag.subscribedCentralCount) 台）"
-                    : "PoweredOn / 未连接"
+                if coordinator.isCompanionConnected {
+                    if diag.rejectedCentralCount > 0 || diag.ignoredUnauthorizedCount > 0 {
+                        let ignored = max(diag.rejectedCentralCount, 1)
+                        return "Connected（主设备 \(diag.subscribedCentralCount) 台 · 已隔离旧设备 \(ignored) 台）"
+                    }
+                    return "Connected（订阅 \(diag.subscribedCentralCount) 台）"
+                }
+                return "PoweredOn / 未连接"
             case .poweredOff: return "PoweredOff"
             case .unauthorized: return "Unauthorized"
             case .unsupported: return "Unsupported"

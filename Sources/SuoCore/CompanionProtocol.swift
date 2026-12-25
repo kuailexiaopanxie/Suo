@@ -288,3 +288,134 @@ public enum SuoCryptoAuth {
         ))
     }
 }
+
+/// Tracks the currently authorized BLE Central so stale / previously-paired phones
+/// (e.g. an old iPhone still holding a revoked secret after re-pairing to a new Android phone)
+/// cannot poison the active phone's HMAC status, hijack connection state, or block auto-lock.
+public struct CentralAuthorizationTracker<ID: Hashable> {
+    public private(set) var authorizedCentralID: ID?
+    public private(set) var lastAuthorizedVerifiedAt: Date?
+    public private(set) var rejectedCentralIDs: Set<ID> = []
+    private var invalidSignatureCentrals: Set<ID> = []
+    public private(set) var ignoredUnauthorizedCount: Int = 0
+
+    public init() {}
+
+    public mutating func resetForSecretChange() {
+        authorizedCentralID = nil
+        lastAuthorizedVerifiedAt = nil
+        rejectedCentralIDs.removeAll()
+        invalidSignatureCentrals.removeAll()
+        ignoredUnauthorizedCount = 0
+    }
+
+    public mutating func resetForPairingOrRetry() {
+        rejectedCentralIDs.removeAll()
+        invalidSignatureCentrals.removeAll()
+    }
+
+    public mutating func recordVerified(
+        centralID: ID,
+        now: Date,
+        subscribedIDs: Set<ID>,
+        isNewPairing: Bool
+    ) {
+        authorizedCentralID = centralID
+        lastAuthorizedVerifiedAt = now
+        rejectedCentralIDs.remove(centralID)
+        invalidSignatureCentrals.remove(centralID)
+
+        if isNewPairing {
+            for other in subscribedIDs where other != centralID {
+                rejectedCentralIDs.insert(other)
+            }
+        }
+        for bad in invalidSignatureCentrals where bad != centralID {
+            rejectedCentralIDs.insert(bad)
+        }
+        invalidSignatureCentrals.removeAll()
+    }
+
+    /// Returns `true` if this verification failure should be surfaced as the active auth failure;
+    /// returns `false` if it came from a revoked / non-authorized bystander central and was isolated.
+    public mutating func shouldReportFailure(
+        _ failure: ResponseVerificationFailure,
+        from centralID: ID,
+        now: Date,
+        subscribedIDs: Set<ID>,
+        isPairingActive: Bool
+    ) -> Bool {
+        if failure == .invalidSignature {
+            invalidSignatureCentrals.insert(centralID)
+        }
+
+        let authorizedIsDifferent = (authorizedCentralID != nil && authorizedCentralID != centralID)
+        let authorizedIsLive: Bool = {
+            guard let authID = authorizedCentralID else { return false }
+            if subscribedIDs.contains(authID) { return true }
+            if let last = lastAuthorizedVerifiedAt, now.timeIntervalSince(last) < 15.0 {
+                return true
+            }
+            return false
+        }()
+
+        if !isPairingActive && rejectedCentralIDs.contains(centralID) {
+            ignoredUnauthorizedCount += 1
+            return false
+        }
+
+        if authorizedIsDifferent && authorizedIsLive {
+            if failure == .invalidSignature && !isPairingActive {
+                rejectedCentralIDs.insert(centralID)
+            }
+            ignoredUnauthorizedCount += 1
+            return false
+        }
+
+        return true
+    }
+
+    /// Returns the subset of currently subscribed centrals that should receive periodic challenges.
+    public func challengeTargetIDs(subscribedIDs: Set<ID>, isPairingActive: Bool) -> Set<ID> {
+        if isPairingActive {
+            return subscribedIDs
+        }
+        if let authID = authorizedCentralID, subscribedIDs.contains(authID) {
+            return [authID]
+        }
+        return subscribedIDs.subtracting(rejectedCentralIDs)
+    }
+
+    public func isEffectivelyConnected(subscribedIDs: Set<ID>, isPairingActive: Bool) -> Bool {
+        !challengeTargetIDs(subscribedIDs: subscribedIDs, isPairingActive: isPairingActive).isEmpty
+    }
+
+    public func shouldRejectUnauthorizedRead(from centralID: ID, isPairingActive: Bool) -> Bool {
+        !isPairingActive && rejectedCentralIDs.contains(centralID)
+    }
+
+    public func activeRejectedCount(in subscribedIDs: Set<ID>) -> Int {
+        subscribedIDs.intersection(rejectedCentralIDs).count
+    }
+}
+
+/// Wire-compatible StatusChar (`53554F4B-0004`) payload carrying screen lock state plus the computer's unique `macID`.
+/// Legacy 1-byte clients only inspect byte 0 (`0x00`/`0x01`), while updated mobile clients read bytes `1...` to verify
+/// they connected to the exact paired computer when multiple Macs/Windows PCs share the same desk.
+public enum StatusPayload {
+    public static func encode(isScreenLocked: Bool, macID: String) -> Data {
+        var out = Data(capacity: 1 + macID.utf8.count)
+        out.append(isScreenLocked ? 0x01 : 0x00)
+        out.append(contentsOf: macID.utf8)
+        return out
+    }
+
+    public static func decode(_ data: Data) -> (isScreenLocked: Bool, macID: String?)? {
+        guard let first = data.first else { return nil }
+        let locked = (first == 0x01)
+        guard data.count > 1 else { return (locked, nil) }
+        let idStr = String(data: data.dropFirst(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (locked, (idStr?.isEmpty == false) ? idStr : nil)
+    }
+}

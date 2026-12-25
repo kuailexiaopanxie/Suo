@@ -245,3 +245,26 @@ object SuoCryptoAuth {
         return VerifiedResponse(flags, rssi, seq, nonce, phoneName)
     }
 }
+
+data class DecodedStatusPayload(
+    val isScreenLocked: Boolean,
+    val remoteMacId: String?
+)
+
+object StatusPayload {
+    fun encode(isScreenLocked: Boolean, macId: String): ByteArray {
+        val idBytes = macId.toByteArray(Charsets.UTF_8)
+        return ByteArray(1 + idBytes.size).also { out ->
+            out[0] = if (isScreenLocked) 0x01 else 0x00
+            System.arraycopy(idBytes, 0, out, 1, idBytes.size)
+        }
+    }
+
+    fun decode(data: ByteArray): DecodedStatusPayload? {
+        if (data.isEmpty()) return null
+        val locked = data[0] == 0x01.toByte()
+        if (data.size == 1) return DecodedStatusPayload(locked, null)
+        val id = String(data, 1, data.size - 1, Charsets.UTF_8).trim()
+        return DecodedStatusPayload(locked, id.ifEmpty { null })
+    }
+}

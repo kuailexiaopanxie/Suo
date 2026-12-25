@@ -40,6 +40,8 @@ public sealed record CompanionDiagnosticSnapshot
     public bool ServiceRegistered { get; init; }
     public bool IsAdvertising { get; init; }
     public int SubscribedCentralCount { get; init; }
+    public int RejectedCentralCount { get; init; }
+    public int IgnoredUnauthorizedCount { get; init; }
     public bool IsHighFrequencyMode { get; init; }
     public int ChallengeIntervalMs { get; init; } = 2200;
     public DateTimeOffset? LastChallengeSentAt { get; init; }
