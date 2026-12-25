@@ -359,3 +359,12 @@ jobs:
             release_assets/OpenSesame-Android.apk
             release_assets/SHA256SUMS.txt
             release_assets/update-manifest.json
+
+      - name: Trigger official website rebuild (zhimakai.men)
+        if: env.WEBSITE_DEPLOY_HOOK != ''
+        env:
+          WEBSITE_DEPLOY_HOOK: ${{ secrets.WEBSITE_DEPLOY_HOOK }}
+        run: |
+          echo "Triggering zhimakai.men automatic rebuild for ${{ github.ref_name }}..."
+          curl --fail --silent --show-error -X POST "$WEBSITE_DEPLOY_HOOK"
+          echo "Website rebuild webhook triggered successfully."
