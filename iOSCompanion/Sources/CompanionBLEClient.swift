@@ -132,11 +132,13 @@ final class CompanionBLEClient: NSObject, ObservableObject {
     private var identityVerifiedByMacId: [String: Bool] = [:]
     private var knownRemoteMacIdByPeripheralUUID: [UUID: String] = [:]
     private var wrongPeripheralsByMacId: [String: Set<UUID>] = [:]
-    private var burstChallengeSeqByMacId: [String: UInt32] = [:]
+    private var hasSentInitialResponseByMacId: [String: Bool] = [:]
+    private var burstInFlightByMacId: [String: Bool] = [:]
     private var burstTargetCountByMacId: [String: Int] = [:]
-    private var burstIntervalNsByMacId: [String: UInt64] = [:]
+    private var burstDeadlineByMacId: [String: Date] = [:]
     private var burstSamplesByMacId: [String: [Int]] = [:]
     private var burstTaskByMacId: [String: Task<Void, Never>] = [:]
+    private var burstSafetyTaskByMacId: [String: Task<Void, Never>] = [:]
     private let motionMonitor = IOSDeviceMotionMonitor()
     private var watchdogTimer: Timer?
 
@@ -452,10 +454,20 @@ final class CompanionBLEClient: NSObject, ObservableObject {
 
     private func cancelRssiBurst(for macId: String) {
         burstTaskByMacId.removeValue(forKey: macId)?.cancel()
+        burstSafetyTaskByMacId.removeValue(forKey: macId)?.cancel()
+        burstInFlightByMacId[macId] = false
         burstSamplesByMacId.removeValue(forKey: macId)
-        burstChallengeSeqByMacId.removeValue(forKey: macId)
         burstTargetCountByMacId.removeValue(forKey: macId)
-        burstIntervalNsByMacId.removeValue(forKey: macId)
+        burstDeadlineByMacId.removeValue(forKey: macId)
+    }
+
+    private func finishRssiBurstAndRespond(for macId: String) {
+        let samples = burstSamplesByMacId[macId] ?? []
+        let aggregated = RSSIFilter.aggregateBurst(samples, allowPositiveCloseRange: true)
+        cancelRssiBurst(for: macId)
+        if let rssi = aggregated {
+            sendSignedResponse(for: macId, usingRSSI: rssi)
+        }
     }
 
     private func syncMotionMonitorLifecycle() {
@@ -488,6 +500,7 @@ final class CompanionBLEClient: NSObject, ObservableObject {
             return
         }
 
+        hasSentInitialResponseByMacId[macId] = true
         var flags: ResponseFlags = [.heartbeat]
         if let queued = pendingFlagsByMacId.removeValue(forKey: macId) {
             flags.formUnion(queued)
@@ -731,6 +744,7 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
             self.didProbeSilenceByMacId.removeValue(forKey: macId)
             self.serviceRediscoverAttemptsByMacId.removeValue(forKey: macId)
             self.identityVerifiedByMacId.removeValue(forKey: macId)
+            self.hasSentInitialResponseByMacId.removeValue(forKey: macId)
             self.cancelRssiBurst(for: macId)
             self.syncMotionMonitorLifecycle()
 
@@ -981,21 +995,35 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
                     $0.isLocked = challenge.flags.contains(.macScreenLocked)
                 }
 
-                // Multi-channel burst sampling across AFH frequency-hopped channels:
-                // - Urgent Face ID unlock / remote lock / pairing: 1 instant read
-                // - High-frequency or locked: 3 reads x 40ms
-                // - Seated normal 2.2s cadence: 4 reads x 45ms
+                // Starvation-free multi-channel burst sampling:
+                // - Initial handshake, urgent Face ID / remote lock, or 0.75s high-freq mode: 1 instant read
+                // - Calm seated 2.2s mode: up to 3 reads x 35ms capped by a hard 320ms wall-clock deadline
                 let queued = self.pendingFlagsByMacId[macId] ?? []
                 let isUrgent = queued.contains(.faceIDUnlockApproved)
                     || queued.contains(.remoteLockRequested)
                     || queued.contains(.pairingConfirm)
                 let highFreq = challenge.flags.contains(.highFrequencyMode) || challenge.flags.contains(.macScreenLocked)
 
+                if self.burstInFlightByMacId[macId] == true {
+                    if isUrgent, !(self.burstSamplesByMacId[macId]?.isEmpty ?? true) {
+                        self.finishRssiBurstAndRespond(for: macId)
+                    }
+                    return
+                }
+
+                let useSeatedBurst = (self.hasSentInitialResponseByMacId[macId] == true) && !isUrgent && !highFreq
                 self.cancelRssiBurst(for: macId)
-                self.burstChallengeSeqByMacId[macId] = challenge.sequence
-                self.burstTargetCountByMacId[macId] = isUrgent ? 1 : (highFreq ? 3 : 4)
-                self.burstIntervalNsByMacId[macId] = highFreq ? 40_000_000 : 45_000_000
+                self.burstInFlightByMacId[macId] = true
+                self.burstTargetCountByMacId[macId] = useSeatedBurst ? 3 : 1
+                self.burstDeadlineByMacId[macId] = Date().addingTimeInterval(useSeatedBurst ? 0.32 : 0.0)
                 self.burstSamplesByMacId[macId] = []
+
+                self.burstSafetyTaskByMacId[macId] = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 550_000_000)
+                    guard !Task.isCancelled, let self, self.burstInFlightByMacId[macId] == true else { return }
+                    self.finishRssiBurstAndRespond(for: macId)
+                }
+
                 peripheral.readRSSI()
             }
         }
@@ -1010,31 +1038,29 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
                 self.burstSamplesByMacId[macId, default: []].append(value)
             }
 
-            let expectedSeq = self.burstChallengeSeqByMacId[macId]
             let targetCount = self.burstTargetCountByMacId[macId] ?? 1
             let samples = self.burstSamplesByMacId[macId] ?? []
-            let sameChallenge = (expectedSeq != nil && self.latestChallenges[macId]?.sequence == expectedSeq)
+            let withinBudget = self.burstDeadlineByMacId[macId].map { Date() < $0 } ?? false
 
-            if !hasError && sameChallenge && samples.count < targetCount && peripheral.state == .connected {
-                let delayNs = self.burstIntervalNsByMacId[macId] ?? 45_000_000
+            if !hasError && self.burstInFlightByMacId[macId] == true && withinBudget && samples.count < targetCount && peripheral.state == .connected {
                 self.burstTaskByMacId[macId]?.cancel()
                 self.burstTaskByMacId[macId] = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: delayNs)
+                    try? await Task.sleep(nanoseconds: 35_000_000)
                     guard !Task.isCancelled,
                           let self,
-                          self.burstChallengeSeqByMacId[macId] == expectedSeq,
+                          self.burstInFlightByMacId[macId] == true,
                           self.peripheralsByMacId[macId]?.identifier == peripheral.identifier,
                           peripheral.state == .connected else {
                         return
                     }
-                    peripheral.readRSSI()
+                    if let deadline = self.burstDeadlineByMacId[macId], Date() >= deadline, !(self.burstSamplesByMacId[macId]?.isEmpty ?? true) {
+                        self.finishRssiBurstAndRespond(for: macId)
+                    } else {
+                        peripheral.readRSSI()
+                    }
                 }
             } else {
-                let aggregated = RSSIFilter.aggregateBurst(samples, allowPositiveCloseRange: true)
-                self.cancelRssiBurst(for: macId)
-                if let rssi = aggregated {
-                    self.sendSignedResponse(for: macId, usingRSSI: rssi)
-                }
+                self.finishRssiBurstAndRespond(for: macId)
             }
         }
     }

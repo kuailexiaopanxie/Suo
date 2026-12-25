@@ -102,13 +102,14 @@ class MultiComputerBleManager(context: Context) {
         var statusChar: BluetoothGattCharacteristic? = null,
         var latestChallenge: ChallengePacket? = null,
         var pendingFlags: Int = 0,
-        var burstChallengeSeq: Long = -1L,
+        var hasSentInitialResponse: Boolean = false,
+        var burstInFlight: Boolean = false,
         var burstTargetCount: Int = 1,
-        var burstIntervalMs: Long = 45L,
+        var burstIntervalMs: Long = 35L,
+        var burstDeadlineMs: Long = 0L,
         val burstSamples: MutableList<Int> = mutableListOf(),
         var burstNextRunnable: Runnable? = null,
-        var isHighPriorityLink: Boolean = false,
-        var lastHighPriorityNeededMs: Long = 0L,
+        var burstSafetyRunnable: Runnable? = null,
         val opQueue: ArrayDeque<() -> Boolean> = ArrayDeque(),
         var opInFlight: Boolean = false,
         var opTimeoutRunnable: Runnable? = null
@@ -123,16 +124,7 @@ class MultiComputerBleManager(context: Context) {
     private var btReceiverRegistered = false
     private var watchdogRunning = false
 
-    private val motionMonitor = DeviceMotionMonitor(appContext) {
-        mainHandler.post {
-            // User just picked up / moved the phone: boost BLE link priority immediately for low-latency tracking
-            sessionsByMacId.values.forEach { session ->
-                if (session.isConnected && session.identityVerified) {
-                    syncConnectionPriority(session, wantHigh = true)
-                }
-            }
-        }
-    }
+    private val motionMonitor = DeviceMotionMonitor(appContext)
 
     private val watchdogRunnable: Runnable = object : Runnable {
         override fun run() {
@@ -627,9 +619,8 @@ class MultiComputerBleManager(context: Context) {
                 val comp = _uiState.value.pairedComputers.firstOrNull { it.macId == session.macId }
                 session.opTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
                 session.opTimeoutRunnable = null
-                session.burstNextRunnable?.let { mainHandler.removeCallbacks(it) }
-                session.burstNextRunnable = null
-                session.burstSamples.clear()
+                cancelBurst(session)
+                session.hasSentInitialResponse = false
                 session.opQueue.clear()
                 session.opInFlight = false
                 session.servicesDiscovered = false
@@ -797,8 +788,10 @@ class MultiComputerBleManager(context: Context) {
                     session.burstSamples.add(rssi)
                 }
 
-                val sameChallenge = session.latestChallenge?.sequence == session.burstChallengeSeq
-                val needMore = sameChallenge &&
+                val now = System.currentTimeMillis()
+                val withinBudget = now < session.burstDeadlineMs
+                val needMore = session.burstInFlight &&
+                    withinBudget &&
                     status == BluetoothGatt.GATT_SUCCESS &&
                     session.burstSamples.size < session.burstTargetCount
 
@@ -807,21 +800,21 @@ class MultiComputerBleManager(context: Context) {
                     val nextRead = Runnable {
                         if (sessionsByMacId[session.macId] === session &&
                             session.isConnected &&
-                            session.latestChallenge?.sequence == session.burstChallengeSeq
+                            session.burstInFlight
                         ) {
-                            session.gatt?.let { activeGatt ->
-                                enqueueOp(session) { activeGatt.readRemoteRssi() }
+                            if (System.currentTimeMillis() >= session.burstDeadlineMs && session.burstSamples.isNotEmpty()) {
+                                finishBurstAndRespond(session)
+                            } else {
+                                session.gatt?.let { activeGatt ->
+                                    enqueueOp(session) { activeGatt.readRemoteRssi() }
+                                }
                             }
                         }
                     }
                     session.burstNextRunnable = nextRead
                     mainHandler.postDelayed(nextRead, session.burstIntervalMs)
                 } else {
-                    val aggregated = SuoCryptoAuth.aggregateRssiBurst(session.burstSamples)
-                    session.burstSamples.clear()
-                    if (aggregated != null) {
-                        sendSignedResponse(session, aggregated)
-                    }
+                    finishBurstAndRespond(session)
                 }
             }
         }
@@ -881,27 +874,20 @@ class MultiComputerBleManager(context: Context) {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun syncConnectionPriority(session: DeviceSession, wantHigh: Boolean) {
-        val gatt = session.gatt ?: return
-        val now = System.currentTimeMillis()
-        if (wantHigh) {
-            session.lastHighPriorityNeededMs = now
-            if (!session.isHighPriorityLink) {
-                try {
-                    if (gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)) {
-                        session.isHighPriorityLink = true
-                    }
-                } catch (_: Exception) {
-                }
-            }
-        } else if (session.isHighPriorityLink && (now - session.lastHighPriorityNeededMs) >= 6_000L) {
-            try {
-                if (gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)) {
-                    session.isHighPriorityLink = false
-                }
-            } catch (_: Exception) {
-            }
+    private fun cancelBurst(session: DeviceSession) {
+        session.burstNextRunnable?.let { mainHandler.removeCallbacks(it) }
+        session.burstNextRunnable = null
+        session.burstSafetyRunnable?.let { mainHandler.removeCallbacks(it) }
+        session.burstSafetyRunnable = null
+        session.burstInFlight = false
+        session.burstSamples.clear()
+    }
+
+    private fun finishBurstAndRespond(session: DeviceSession) {
+        val aggregated = SuoCryptoAuth.aggregateRssiBurst(session.burstSamples)
+        cancelBurst(session)
+        if (aggregated != null) {
+            sendSignedResponse(session, aggregated)
         }
     }
 
@@ -997,24 +983,39 @@ class MultiComputerBleManager(context: Context) {
                     ResponseFlags.REMOTE_LOCK_REQUESTED or
                     ResponseFlags.PAIRING_CONFIRM
                 )) != 0
-            val wantHighPriority = isUrgentCommand || challenge.isHighFrequency ||
-                challenge.isScreenLocked || motionMonitor.isActivelyMoving()
-            syncConnectionPriority(session, wantHigh = wantHighPriority)
 
-            // Multi-channel burst sampling across AFH frequency-hopped BLE channels:
-            // - Urgent unlock/lock/pairing: 1 instant sample (0ms extra delay)
-            // - High-frequency / locked: 3 samples x 40ms (80ms span, kills single-channel fades)
-            // - Normal seated 2.2s cadence: 4 samples x 45ms (135ms span across 4 channels)
-            session.burstNextRunnable?.let { mainHandler.removeCallbacks(it) }
-            session.burstNextRunnable = null
-            session.burstSamples.clear()
-            session.burstChallengeSeq = challenge.sequence
-            session.burstTargetCount = when {
-                isUrgentCommand -> 1
-                challenge.isHighFrequency || challenge.isScreenLocked -> 3
-                else -> 4
+            // If a burst is already in flight, keep latestChallenge fresh instead of cancelling & starving responses!
+            if (session.burstInFlight) {
+                if (isUrgentCommand && session.burstSamples.isNotEmpty()) {
+                    finishBurstAndRespond(session)
+                }
+                return
             }
-            session.burstIntervalMs = if (challenge.isHighFrequency || challenge.isScreenLocked) 40L else 45L
+
+            // Starvation-free multi-channel burst sampling:
+            // - First handshake, urgent lock/unlock, or 0.75s high-freq/locked mode: 1 instant read (<60ms, zero overlap!)
+            // - Calm seated 2.2s mode: up to 3 reads x 35ms capped by a hard 320ms wall-clock deadline
+            val useSeatedBurst = session.hasSentInitialResponse &&
+                !isUrgentCommand &&
+                !challenge.isHighFrequency &&
+                !challenge.isScreenLocked
+
+            val now = System.currentTimeMillis()
+            session.burstInFlight = true
+            session.burstSamples.clear()
+            session.burstTargetCount = if (useSeatedBurst) 3 else 1
+            session.burstIntervalMs = 35L
+            session.burstDeadlineMs = now + if (useSeatedBurst) 320L else 0L
+
+            session.burstSafetyRunnable?.let { mainHandler.removeCallbacks(it) }
+            val safety = Runnable {
+                if (sessionsByMacId[session.macId] === session && session.burstInFlight) {
+                    finishBurstAndRespond(session)
+                }
+            }
+            session.burstSafetyRunnable = safety
+            mainHandler.postDelayed(safety, 550L)
+
             enqueueOp(session) { gatt.readRemoteRssi() }
         }
     }
@@ -1026,11 +1027,10 @@ class MultiComputerBleManager(context: Context) {
         if (chChar != null) {
             enqueueOp(session) { gatt.readCharacteristic(chChar) }
         } else {
-            session.burstNextRunnable?.let { mainHandler.removeCallbacks(it) }
-            session.burstNextRunnable = null
-            session.burstSamples.clear()
-            session.burstChallengeSeq = session.latestChallenge?.sequence ?: -1L
+            cancelBurst(session)
+            session.burstInFlight = true
             session.burstTargetCount = 1
+            session.burstDeadlineMs = 0L
             enqueueOp(session) { gatt.readRemoteRssi() }
         }
     }
@@ -1043,6 +1043,7 @@ class MultiComputerBleManager(context: Context) {
         val gatt = session.gatt ?: return
         val respChar = session.responseChar ?: return
 
+        session.hasSentInitialResponse = true
         val flags = ResponseFlags.HEARTBEAT or session.pendingFlags or motionMonitor.currentMotionFlags()
         session.pendingFlags = 0
 
@@ -1098,9 +1099,7 @@ class MultiComputerBleManager(context: Context) {
     private fun disconnectSession(macId: String) {
         val session = sessionsByMacId.remove(macId) ?: return
         session.opTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-        session.burstNextRunnable?.let { mainHandler.removeCallbacks(it) }
-        session.burstNextRunnable = null
-        session.burstSamples.clear()
+        cancelBurst(session)
         session.opQueue.clear()
         session.isConnected = false
         try {

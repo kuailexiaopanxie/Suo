@@ -109,6 +109,9 @@ public final class AppCoordinator: ObservableObject {
             guard config != oldValue else { return }
             saveConfig()
             syncCompanionServer()
+            if config.isMonitoringEnabled && !oldValue.isMonitoringEnabled {
+                companionServer.retryConnection()
+            }
         }
     }
 
