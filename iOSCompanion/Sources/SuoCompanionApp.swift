@@ -36,6 +36,9 @@ struct ContentView: View {
 
     private var activeComputer: PairedComputerCredential? { client.selectedComputer }
     private var activeLive: ComputerLiveState { client.selectedLiveState }
+    private var appVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.16"
+    }
 
     var body: some View {
         ZStack {
@@ -44,9 +47,14 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 // Minimalist Header
                 HStack {
-                    Text("芝麻")
-                        .font(.system(size: 26, weight: .bold))
-                        .foregroundStyle(inkColor)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("芝麻")
+                            .font(.system(size: 26, weight: .bold))
+                            .foregroundStyle(inkColor)
+                        Text("v\(appVersion)")
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .foregroundStyle(mutedColor.opacity(0.85))
+                    }
                     Spacer()
                     Button {
                         showQRScanner = true
