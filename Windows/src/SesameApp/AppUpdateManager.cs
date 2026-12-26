@@ -32,15 +32,16 @@ public sealed record AppUpdateState(
 
 /// <summary>
 /// Native Windows updater powered by GitHub Releases `update-manifest.json`:
-/// - Strict HTTPS GitHub host allowlist + SHA-256 verification before extraction
-/// - Mode B (portable): zero-UAC atomic binary replacement + automatic relaunch
-/// - Mode A (System Service + Credential Provider DLL): single-UAC hot-swap via bundled `install_mode_a.ps1 -Silent`
+/// - Strict HTTPS GitHub host allowlist + SHA-256 verification before extraction/execution
+/// - Inno Setup installations / Mode A: downloads verified `OpenSesame-Setup-x64.exe` and runs `/VERYSILENT` in-place upgrade
+/// - Mode B portable zip fallback: zero-UAC atomic `SesameApp.exe` replacement + automatic relaunch
 /// </summary>
 public sealed class AppUpdateManager : IDisposable
 {
     private const string PrefKeyPath = @"Software\OpenSesame";
     private const string AutoCheckValueName = "AutoCheckUpdates";
     private const string LastAutoCheckValueName = "LastAutoCheckUnix";
+    private const string InstalledViaSetupValueName = "InstalledViaSetup";
     private const long StartupDedupSeconds = 30 * 60;
     private static readonly TimeSpan PeriodicCheckInterval = TimeSpan.FromHours(4);
 
@@ -132,7 +133,7 @@ public sealed class AppUpdateManager : IDisposable
 
             if (manifest is not null &&
                 manifest.IsNewerThan(CurrentVersion) &&
-                manifest.WindowsX64 is { IsTrustedAndValid: true })
+                (manifest.WindowsX64Installer is { IsTrustedAndValid: true } || manifest.WindowsX64 is { IsTrustedAndValid: true }))
             {
                 SetState(new AppUpdateState(
                     UpdatePhaseKind.Available,
@@ -173,7 +174,10 @@ public sealed class AppUpdateManager : IDisposable
     public async Task DownloadAndInstallAsync(bool isModeAInstalled, Action requestAppExit)
     {
         var manifest = State.Manifest;
-        var asset = manifest?.WindowsX64;
+        bool installedViaSetup = IsInstalledViaSetup();
+        bool useInstallerExe = (installedViaSetup || isModeAInstalled)
+            && manifest?.WindowsX64Installer is { IsTrustedAndValid: true };
+        var asset = useInstallerExe ? manifest?.WindowsX64Installer : manifest?.WindowsX64;
         if (manifest is null || asset is null || !asset.IsTrustedAndValid)
         {
             SetState(new AppUpdateState(UpdatePhaseKind.Failed, Message: "更新包信息无效或来源不受信任"));
@@ -185,10 +189,11 @@ public sealed class AppUpdateManager : IDisposable
         try
         {
             Directory.CreateDirectory(workDir);
-            string zipPath = Path.Combine(workDir, "OpenSesame-Windows-x64.zip");
+            string downloadName = useInstallerExe ? "OpenSesame-Setup-x64.exe" : "OpenSesame-Windows-x64.zip";
+            string downloadPath = Path.Combine(workDir, downloadName);
 
             SetState(new AppUpdateState(UpdatePhaseKind.Downloading, manifest, 0.0, 0.0, $"正在下载 v{manifest.Version}（0%）..."));
-            await DownloadWithProgressAsync(asset.Url, zipPath, (pct, bps) =>
+            await DownloadWithProgressAsync(asset.Url, downloadPath, (pct, bps) =>
             {
                 string sp = FormatSpeed(bps);
                 string tail = string.IsNullOrEmpty(sp) ? "" : $" · {sp}";
@@ -203,7 +208,7 @@ public sealed class AppUpdateManager : IDisposable
             SetState(new AppUpdateState(UpdatePhaseKind.Installing, manifest, 1.0, 0.0, $"正在校验 SHA-256 并准备升级 v{manifest.Version}..."));
 
             string actualHash;
-            await using (var fs = File.OpenRead(zipPath))
+            await using (var fs = File.OpenRead(downloadPath))
             {
                 byte[] hashBytes = await SHA256.HashDataAsync(fs);
                 actualHash = Convert.ToHexString(hashBytes).ToLowerInvariant();
@@ -216,8 +221,33 @@ public sealed class AppUpdateManager : IDisposable
                 return;
             }
 
+            if (useInstallerExe)
+            {
+                string typeArg = isModeAInstalled ? " /TYPE=mode_a" : "";
+                try
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = downloadPath,
+                        Arguments = $"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /SP-{typeArg}",
+                        UseShellExecute = true,
+                        Verb = "runas"
+                    };
+                    Process.Start(psi);
+                }
+                catch (Win32Exception)
+                {
+                    TryDeleteDirectory(workDir);
+                    SetState(new AppUpdateState(UpdatePhaseKind.Available, manifest, Message: "未获得管理员授权，安装升级已取消"));
+                    return;
+                }
+
+                requestAppExit();
+                return;
+            }
+
             string extractDir = Path.Combine(workDir, "extracted");
-            ZipFile.ExtractToDirectory(zipPath, extractDir, overwriteFiles: true);
+            ZipFile.ExtractToDirectory(downloadPath, extractDir, overwriteFiles: true);
 
             if (isModeAInstalled)
             {
@@ -381,6 +411,16 @@ public sealed class AppUpdateManager : IDisposable
         return string.IsNullOrEmpty(note)
             ? $"发现新版本 v{manifest.Version}"
             : $"发现新版本 v{manifest.Version} · {note}";
+    }
+
+    private static bool IsInstalledViaSetup()
+    {
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(PrefKeyPath, false);
+            return key?.GetValue(InstalledViaSetupValueName) is int flag && flag != 0;
+        }
+        catch { return false; }
     }
 
     private static string ReadCurrentVersion()

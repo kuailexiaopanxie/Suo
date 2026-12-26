@@ -97,6 +97,7 @@ class MultiComputerBleManager(context: Context) {
         var servicesDiscovered: Boolean = false,
         var servicesDiscoveryRequested: Boolean = false,
         var identityVerified: Boolean = false,
+        var negotiatedMtu: Int = 23,
         var challengeChar: BluetoothGattCharacteristic? = null,
         var responseChar: BluetoothGattCharacteristic? = null,
         var statusChar: BluetoothGattCharacteristic? = null,
@@ -576,6 +577,7 @@ class MultiComputerBleManager(context: Context) {
                     session.servicesDiscovered = false
                     session.servicesDiscoveryRequested = false
                     session.identityVerified = false
+                    session.negotiatedMtu = 23
                     updateLive(session.macId) { it.copy(statusMessage = "已发现 ${comp?.macName ?: "电脑"}，正在核验电脑身份...") }
 
                     // Request MTU 185 so 56-88B HMAC responses never truncate at Android's 20B default!
@@ -606,9 +608,11 @@ class MultiComputerBleManager(context: Context) {
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             mainHandler.post {
-                if (sessionsByMacId[session.macId] !== session || !session.isConnected ||
-                    session.servicesDiscovered || session.servicesDiscoveryRequested
-                ) return@post
+                if (sessionsByMacId[session.macId] !== session || !session.isConnected) return@post
+                if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) {
+                    session.negotiatedMtu = mtu
+                }
+                if (session.servicesDiscovered || session.servicesDiscoveryRequested) return@post
                 session.servicesDiscoveryRequested = true
                 try { gatt.discoverServices() } catch (_: Exception) {}
             }
@@ -1064,7 +1068,12 @@ class MultiComputerBleManager(context: Context) {
         )
 
         val supportsNoResp = (respChar.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
-        val writeType = if (supportsNoResp) {
+        val useNoResp = SuoCryptoAuth.shouldUseWriteWithoutResponse(
+            supportsNoResponse = supportsNoResp,
+            negotiatedMtu = session.negotiatedMtu,
+            payloadSize = signedPacket.size
+        )
+        val writeType = if (useNoResp) {
             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         } else {
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT

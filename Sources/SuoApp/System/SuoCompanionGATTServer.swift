@@ -178,9 +178,19 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
                 self.peripheralManager = CBPeripheralManager(delegate: self, queue: self.gattQueue)
             } else if let pm = self.peripheralManager, pm.state == .poweredOn {
                 if self.serviceRegistered {
-                    // Restart advertising burst so newly scanning phones discover this Mac immediately
-                    if pm.isAdvertising { pm.stopAdvertising() }
-                    self.startBLEAdvertising(on: pm)
+                    if pm.isAdvertising {
+                        // Brief async pause avoids macOS bluetoothd dropping back-to-back stop+start calls
+                        pm.stopAdvertising()
+                        self.gattQueue.asyncAfter(deadline: .now() + .milliseconds(160)) { [weak self] in
+                            guard let self, self.isServerEnabled,
+                                  let activePM = self.peripheralManager,
+                                  activePM.state == .poweredOn,
+                                  !activePM.isAdvertising else { return }
+                            self.startBLEAdvertising(on: activePM)
+                        }
+                    } else {
+                        self.startBLEAdvertising(on: pm)
+                    }
                 } else {
                     self.ensureServiceAndAdvertising(on: pm)
                 }
@@ -208,7 +218,11 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
 
     public func triggerImmediateChallenge() {
         gattQueue.async { [weak self] in
-            self?.broadcastFreshChallenge()
+            guard let self else { return }
+            if let pm = self.peripheralManager, pm.state == .poweredOn, self.isServerEnabled {
+                self.ensureServiceAndAdvertising(on: pm)
+            }
+            self.broadcastFreshChallenge()
         }
     }
 
@@ -379,6 +393,11 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
             emitPairingState(.failed("二维码已过期，请重新生成"))
         }
 
+        // Self-heal BLE advertising if macOS bluetoothd silently stopped it after sleep/disconnect
+        if let pm = peripheralManager, pm.state == .poweredOn, isServerEnabled, serviceRegistered, !pm.isAdvertising {
+            startBLEAdvertising(on: pm)
+        }
+
         let targets = activeSubscribedCentrals()
         guard let pm = peripheralManager, pm.state == .poweredOn,
               let chChar = challengeChar,
@@ -519,6 +538,9 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
         subscribedCentrals.removeValue(forKey: central.identifier)
         consumedSequencesByCentral.removeValue(forKey: central.identifier)
         syncReportedConnectionState()
+        if isServerEnabled && peripheral.state == .poweredOn && serviceRegistered && !peripheral.isAdvertising {
+            startBLEAdvertising(on: peripheral)
+        }
         emitDiagnostics()
     }
 

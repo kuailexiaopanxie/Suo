@@ -6,7 +6,8 @@
 #>
 param(
     [string]$InstallDir = "$env:ProgramFiles\OpenSesame",
-    [switch]$Silent
+    [switch]$Silent,
+    [switch]$NoLaunch
 )
 
 $ErrorActionPreference = "Stop"
@@ -61,10 +62,19 @@ if ($existingSvc) {
 
 Write-Host "==> [2/5] 复制程序文件至 $InstallDir ..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-Copy-Item -Path $ServiceExeSrc -Destination (Join-Path $InstallDir "SesameService.exe") -Force
-Copy-Item -Path $CredDllSrc -Destination (Join-Path $InstallDir "SesameCredProvider.dll") -Force
+
+function Copy-IfDifferentPath([string]$Src, [string]$Dst) {
+    $srcFull = [System.IO.Path]::GetFullPath($Src)
+    $dstFull = [System.IO.Path]::GetFullPath($Dst)
+    if (-not [string]::Equals($srcFull, $dstFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Copy-Item -Path $srcFull -Destination $dstFull -Force
+    }
+}
+
+Copy-IfDifferentPath $ServiceExeSrc (Join-Path $InstallDir "SesameService.exe")
+Copy-IfDifferentPath $CredDllSrc (Join-Path $InstallDir "SesameCredProvider.dll")
 if ($AppExeSrc) {
-    Copy-Item -Path $AppExeSrc -Destination (Join-Path $InstallDir "SesameApp.exe") -Force
+    Copy-IfDifferentPath $AppExeSrc (Join-Path $InstallDir "SesameApp.exe")
 }
 
 Write-Host "==> [3/5] 部署并注册原生锁屏解锁插件 (ICredentialProviderV2)..." -ForegroundColor Cyan
@@ -105,14 +115,14 @@ Start-Service -Name $ServiceName
 
 Write-Host "==> [5/5] 启动系统托盘程序..." -ForegroundColor Cyan
 $installedApp = Join-Path $InstallDir "SesameApp.exe"
-if (Test-Path $installedApp) {
+if (-not $NoLaunch -and (Test-Path $installedApp)) {
     Start-Process -FilePath $installedApp
 }
 
 if (-not $Silent) {
     Write-Host ""
     Write-Host "模式 A 安装成功！" -ForegroundColor Green
-    Write-Host "  1. 请在托盘打开「芝麻开门」->「设备认主」用 iPhone「芝麻」扫码配对。"
+    Write-Host "  1. 请在托盘打开「芝麻开门」->「设备认主」用手机「芝麻」扫码配对。"
     Write-Host "  2. 前往「安全防护与自检」-> 确认已选择「模式 A 全自动」，并填入 Windows 登录用户名与密码（仅经 DPAPI 加密存本机）。"
     Write-Host "  3. 点击「一键自检开关门」验证全自动锁屏与无感解锁。"
 }

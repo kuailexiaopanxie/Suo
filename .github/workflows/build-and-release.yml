@@ -156,15 +156,48 @@ jobs:
           Copy-Item "Windows\README.md" "$stage\README.md" -Force
 
           Compress-Archive -Path "$stage\*" -DestinationPath "Windows\dist\OpenSesame-Windows-x64.zip" -Force
-          $hash = (Get-FileHash -Path "Windows\dist\OpenSesame-Windows-x64.zip" -Algorithm SHA256).Hash.ToLower()
-          Set-Content -Path "Windows\dist\SHA256SUMS-Windows.txt" -Value "$hash  OpenSesame-Windows-x64.zip"
-          Write-Host "Packaged OpenSesame-Windows-x64.zip (SHA-256: $hash)"
+          $zipHash = (Get-FileHash -Path "Windows\dist\OpenSesame-Windows-x64.zip" -Algorithm SHA256).Hash.ToLower()
+          Write-Host "Packaged OpenSesame-Windows-x64.zip (SHA-256: $zipHash)"
+
+      - name: Build Windows Graphical Installer (OpenSesame-Setup-x64.exe via Inno Setup)
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $iscc) {
+            Write-Host "ISCC.exe not preinstalled; installing Inno Setup via winget/choco..."
+            choco install innosetup -y --no-progress
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw "Failed to locate Inno Setup compiler (ISCC.exe)"
+          }
+
+          Write-Host "Using Inno Setup compiler: $iscc"
+          & $iscc "/DAppVersion=$env:NUMERIC_VERSION" "/DStageDir=..\dist\OpenSesame-Windows-x64" "Windows\installer\OpenSesame.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
+          }
+
+          $zipHash = (Get-FileHash -Path "Windows\dist\OpenSesame-Windows-x64.zip" -Algorithm SHA256).Hash.ToLower()
+          $exeHash = (Get-FileHash -Path "Windows\dist\OpenSesame-Setup-x64.exe" -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$zipHash  OpenSesame-Windows-x64.zip",
+            "$exeHash  OpenSesame-Setup-x64.exe"
+          ) | Set-Content -Path "Windows\dist\SHA256SUMS-Windows.txt"
+          Write-Host "Built OpenSesame-Setup-x64.exe (SHA-256: $exeHash)"
 
       - name: Upload OpenSesame-Windows-x64 artifact
         uses: actions/upload-artifact@v4
         with:
           name: OpenSesame-Windows-x64
           path: |
+            Windows/dist/OpenSesame-Setup-x64.exe
             Windows/dist/OpenSesame-Windows-x64.zip
             Windows/dist/SHA256SUMS-Windows.txt
           retention-days: 90
@@ -312,6 +345,10 @@ jobs:
                   "url": f"{base_dl}/OpenSesame-Windows-x64.zip",
                   "sha256": sums["OpenSesame-Windows-x64.zip"],
               },
+              "windows_x64_installer": {
+                  "url": f"{base_dl}/OpenSesame-Setup-x64.exe",
+                  "sha256": sums["OpenSesame-Setup-x64.exe"],
+              },
               "android_apk": {
                   "url": f"{base_dl}/OpenSesame-Android.apk",
                   "sha256": sums["OpenSesame-Android.apk"],
@@ -342,9 +379,8 @@ jobs:
             - **安全存储说明**：蓝牙 32 字节配对密钥存于本机硬件绑定 AES-256-GCM 加密库（启动/重启/更新 0 弹窗）；Mac 开机密码仍严格存放在系统登录钥匙串中（更新后首次自动解锁点一次「始终允许」即可）。
 
             #### Windows 10/11 笔记本版（x64 · 含模式 A & 模式 B）
-            - 下载 **`OpenSesame-Windows-x64.zip`** 并解压：
-              - **模式 B（免管理员开箱即用）**：直接双击 **`SesameApp.exe`**，离开自动锁屏并熄屏，靠近自动唤醒屏幕（可直接配合 Windows Hello / PIN）。
-              - **模式 A（全自动无感解锁）**：双击 **`Install-ModeA-Admin.bat`**（确认管理员授权）部署 Session 0 后台守护服务与原生 C++ `ICredentialProviderV2` 锁屏插件，在「安全防护与自检」保存本机 Windows 登录密码（仅经 DPAPI 加密存本机）即可走近全自动解锁；卸载运行 **`Uninstall-ModeA-Admin.bat`**。
+            - **推荐（标准图形化安装向导）**：直接下载并双击 **`OpenSesame-Setup-x64.exe`**，向导内直接选择 **模式 A（全自动无感解锁）** 或 **模式 B（轻量守护）**，自动建快捷方式，并支持在 Windows「设置 → 应用 → 已安装的应用」一键干净卸载及应用内静默升级。
+            - **便携压缩包（免安装）**：也可下载 **`OpenSesame-Windows-x64.zip`** 解压后直接双击 **`SesameApp.exe`**（模式 B 免管理员开箱即用）。
 
             #### Android 10+ 伴侣端「芝麻」（`.apk` 直接安装）
             - 在安卓手机直接下载 **`OpenSesame-Android.apk`** 点击安装即可（免谷歌框架，离线扫码）；
@@ -355,6 +391,7 @@ jobs:
           files: |
             release_assets/OpenSesame-macOS-arm64.dmg
             release_assets/OpenSesame-macOS-arm64.zip
+            release_assets/OpenSesame-Setup-x64.exe
             release_assets/OpenSesame-Windows-x64.zip
             release_assets/OpenSesame-Android.apk
             release_assets/SHA256SUMS.txt

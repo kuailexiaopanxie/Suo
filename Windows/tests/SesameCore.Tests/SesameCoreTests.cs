@@ -202,6 +202,10 @@ public sealed class SesameCoreTests
           "windows_x64": {
             "url": "https://github.com/kuailexiaopanxie/Suo/releases/download/v1.0.2/OpenSesame-Windows-x64.zip",
             "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          },
+          "windows_x64_installer": {
+            "url": "https://github.com/kuailexiaopanxie/Suo/releases/download/v1.0.2/OpenSesame-Setup-x64.exe",
+            "sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
           }
         }
         """;
@@ -210,6 +214,7 @@ public sealed class SesameCoreTests
         Assert.True(manifest!.IsNewerThan("1.0.1"));
         Assert.False(manifest.IsNewerThan("1.0.2"));
         Assert.True(manifest.WindowsX64!.IsTrustedAndValid);
+        Assert.True(manifest.WindowsX64Installer!.IsTrustedAndValid);
         Assert.False(AppUpdateConstants.IsTrustedDownloadUrl("http://github.com/fake.zip"));
         Assert.False(AppUpdateConstants.IsTrustedDownloadUrl("https://evil.com/fake.zip"));
     }

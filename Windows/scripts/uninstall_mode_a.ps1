@@ -4,7 +4,9 @@
     彻底卸载「芝麻开门」Windows 模式 A 后台服务与原生锁屏解锁插件，清理全部注册表项。
 #>
 param(
-    [string]$InstallDir = "$env:ProgramFiles\OpenSesame"
+    [string]$InstallDir = "$env:ProgramFiles\OpenSesame",
+    [switch]$KeepInstallDir,
+    [switch]$Silent
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,9 +55,11 @@ if (Test-Path $System32Dll) {
 }
 
 Write-Host "==> [4/4] 清理安装目录 $InstallDir ..." -ForegroundColor Cyan
-if (Test-Path $InstallDir) {
+if (-not $KeepInstallDir -and (Test-Path $InstallDir)) {
     Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Write-Host ""
-Write-Host "模式 A 已彻底卸载完成！如需免管理员轻量版（模式 B），直接双击解压包中的 SesameApp.exe 即可。" -ForegroundColor Green
+if (-not $Silent) {
+    Write-Host ""
+    Write-Host "模式 A 已彻底卸载完成！如需免管理员轻量版（模式 B），直接双击解压包中的 SesameApp.exe 即可。" -ForegroundColor Green
+}

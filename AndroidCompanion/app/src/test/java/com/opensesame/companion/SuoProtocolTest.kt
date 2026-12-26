@@ -193,4 +193,13 @@ class SuoProtocolTest {
         assertEquals(-46, SuoCryptoAuth.aggregateRssiBurst(listOf(-64, -47, -46)))
         assertNull(SuoCryptoAuth.aggregateRssiBurst(listOf(127, -125)))
     }
+
+    @Test
+    fun writeTypeFallback_switchesToLongWriteWhenWindowsMtuTooSmall() {
+        assertTrue(SuoCryptoAuth.shouldUseWriteWithoutResponse(supportsNoResponse = true, negotiatedMtu = 185, payloadSize = 66))
+        assertFalse(SuoCryptoAuth.shouldUseWriteWithoutResponse(supportsNoResponse = true, negotiatedMtu = 23, payloadSize = 66))
+        assertFalse(SuoCryptoAuth.shouldUseWriteWithoutResponse(supportsNoResponse = true, negotiatedMtu = 64, payloadSize = 66))
+        assertTrue(SuoCryptoAuth.shouldUseWriteWithoutResponse(supportsNoResponse = true, negotiatedMtu = 69, payloadSize = 66))
+        assertFalse(SuoCryptoAuth.shouldUseWriteWithoutResponse(supportsNoResponse = false, negotiatedMtu = 185, payloadSize = 66))
+    }
 }

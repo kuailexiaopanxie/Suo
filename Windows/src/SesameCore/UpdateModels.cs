@@ -126,6 +126,9 @@ public sealed record AppUpdateManifest
     [JsonPropertyName("windows_x64")]
     public UpdateAssetInfo? WindowsX64 { get; init; }
 
+    [JsonPropertyName("windows_x64_installer")]
+    public UpdateAssetInfo? WindowsX64Installer { get; init; }
+
     public bool IsNewerThan(string currentVersion)
     {
         return SemanticVersion.TryParse(Version, out var remote)

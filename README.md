@@ -16,7 +16,7 @@
 | 平台 | 下载文件 | 说明 |
 | :--- | :--- | :--- |
 | **macOS 14+（Apple Silicon M 芯片）** | `OpenSesame-macOS-arm64.dmg` / `.zip` | 原生极简菜单栏应用，内置 SHA-256 一键自动更新 |
-| **Windows 10/11 笔记本（x64）** | `OpenSesame-Windows-x64.zip` | 一包同时内置 **模式 B（免管理员便携版）** 与 **模式 A（全自动无感解锁服务+锁屏插件）** |
+| **Windows 10/11 笔记本（x64）** | `OpenSesame-Setup-x64.exe` / `.zip` | 标准中文图形化安装向导（可选 **模式 A 全自动解锁** / **模式 B 轻量守护**，支持系统一键卸载与静默更新），另附免安装便携 `.zip` |
 | **Android 10+ 伴侣端「芝麻」** | `OpenSesame-Android.apk` | 直接安装，免谷歌服务框架，支持离线扫码、后台防杀保活与一键更新 |
 | **iPhone 伴侣端「芝麻」（iOS 17+）** | 源码目录 `iOSCompanion/` | 使用 Xcode 连接 iPhone 按 `⌘R` 安装 |
 
@@ -55,9 +55,8 @@
 4. 在 **「设备认主」** 点击 **「生成配对二维码」**，用手机「芝麻」扫码即可完成认主。
 
 ### 2. Windows 10/11 笔记本端（x64）
-下载并解压 **`OpenSesame-Windows-x64.zip`**，两种模式按需任选、随时切换：
-- **模式 B（免管理员开箱即用）**：直接双击 **`SesameApp.exe`**，离开自动锁屏并熄屏，走近自动点亮屏幕（可直接配合 Windows Hello 人脸/指纹或 PIN）。
-- **模式 A（全自动无感解锁）**：双击 **`Install-ModeA-Admin.bat`**（确认管理员授权）一键安装 Session 0 后台服务与原生 C++ `ICredentialProviderV2` 锁屏插件；在设置「安全防护与自检」切到「模式 A 全自动」并保存本机 Windows 登录密码（经 DPAPI 加密仅存本机）即可走近全自动进桌面。卸载只需双击 **`Uninstall-ModeA-Admin.bat`**。
+- **推荐（标准安装向导）**：下载并双击 **`OpenSesame-Setup-x64.exe`**，安装过程中直接选择 **模式 A（全自动无感解锁）** 或 **模式 B（轻量守护，离开锁屏/靠近亮屏）**，自动配置快捷方式与开机自启；后续可在 Windows **「设置 → 应用 → 已安装的应用」** 中一键干净卸载，并支持应用内静默更新。
+- **便携免安装版**：也可下载 **`OpenSesame-Windows-x64.zip`** 解压后直接双击 **`SesameApp.exe`**（模式 B 免管理员开箱即用）。
 - 详细说明与硬件要求见 [Windows/README.md](Windows/README.md)。
 
 ### 3. Android 10+ 伴侣端「芝麻」

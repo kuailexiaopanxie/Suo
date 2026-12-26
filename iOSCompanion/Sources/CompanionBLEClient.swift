@@ -524,7 +524,9 @@ final class CompanionBLEClient: NSObject, ObservableObject {
             secret: secret
         )
 
-        let writeType: CBCharacteristicWriteType = respChar.properties.contains(.writeWithoutResponse)
+        let canFitWithoutResponse = respChar.properties.contains(.writeWithoutResponse)
+            && p.maximumWriteValueLength(for: .withoutResponse) >= signedData.count
+        let writeType: CBCharacteristicWriteType = canFitWithoutResponse
             ? .withoutResponse
             : .withResponse
         p.writeValue(signedData, for: respChar, type: writeType)

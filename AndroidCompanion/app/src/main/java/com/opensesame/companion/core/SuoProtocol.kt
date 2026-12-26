@@ -163,6 +163,20 @@ object SuoCryptoAuth {
     }
 
     /**
+     * BLE ATT Write Without Response cannot fragment payloads larger than (MTU - 3).
+     * Fall back to Write With Response (ATT Prepared/Long Write) whenever negotiated MTU is too small.
+     */
+    fun shouldUseWriteWithoutResponse(
+        supportsNoResponse: Boolean,
+        negotiatedMtu: Int,
+        payloadSize: Int
+    ): Boolean {
+        if (!supportsNoResponse) return false
+        val maxSinglePacket = (negotiatedMtu - 3).coerceAtLeast(20)
+        return payloadSize <= maxSinglePacket
+    }
+
+    /**
      * Asymmetric upper-envelope aggregator for 3-4 rapid BLE readRemoteRssi() bursts across
      * frequency-hopped channels. Rejects deep destructive multipath nulls (-15..-25 dB) as well
      * as isolated positive outliers.
