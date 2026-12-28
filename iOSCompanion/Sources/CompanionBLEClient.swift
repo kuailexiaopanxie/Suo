@@ -144,6 +144,7 @@ final class CompanionBLEClient: NSObject, ObservableObject {
     private var isBroadFallbackScanActive: Bool = false
     private var broadFallbackTimerTask: Task<Void, Never>?
     private var lastConnectAttemptByPeripheralUUID: [UUID: Date] = [:]
+    private var broadMatchedPeripheralUUIDs: Set<UUID> = []
     private let motionMonitor = IOSDeviceMotionMonitor()
     private var watchdogTimer: Timer?
 
@@ -293,6 +294,7 @@ final class CompanionBLEClient: NSObject, ObservableObject {
         knownRemoteMacIdByPeripheralUUID = knownRemoteMacIdByPeripheralUUID.filter { activeVerifiedUUIDs.contains($0.key) }
         macIdByPeripheralUUID = macIdByPeripheralUUID.filter { activeVerifiedUUIDs.contains($0.key) }
         lastConnectAttemptByPeripheralUUID.removeAll()
+        broadMatchedPeripheralUUIDs.removeAll()
     }
 
     private func stopBroadFallbackScan() {
@@ -496,10 +498,18 @@ final class CompanionBLEClient: NSObject, ObservableObject {
 
             case .connecting:
                 anyDisconnected = true
-                if let started = connectingStartedAtByMacId[macId], now.timeIntervalSince(started) >= 15.0 {
+                let timeoutSecs: TimeInterval = (macId == pendingPairingMacId) ? 8.0 : 15.0
+                if let started = connectingStartedAtByMacId[macId], now.timeIntervalSince(started) >= timeoutSecs {
+                    let wasBroadOnly = broadMatchedPeripheralUUIDs.contains(p.identifier)
+                    if wasBroadOnly {
+                        wrongPeripheralsByMacId[macId, default: []].insert(p.identifier)
+                    }
+                    let msg = wasBroadOnly
+                        ? "未收到 \(comp.macName) 的芝麻服务响应，请检查电脑蓝牙或重启模式服务..."
+                        : "连接 \(comp.macName) 建链超时，正在重试..."
                     recoverStaleConnection(
                         for: macId,
-                        statusMessage: "正在重新搜索 \(comp.macName)..."
+                        statusMessage: msg
                     )
                 }
 
@@ -772,14 +782,17 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
         rssi RSSI: NSNumber
     ) {
         Task { @MainActor in
+            let isConnectable = (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue ?? true
+            guard isConnectable else { return }
+
             let advName = ((advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            let targetSvcUUID = CBUUID(string: SuoGATTConstants.serviceUUIDString)
+            let advServices = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? [])
+                + (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? [])
+            let advertisesOurService = advServices.contains(targetSvcUUID)
 
             if self.isBroadFallbackScanActive {
-                let targetSvcUUID = CBUUID(string: SuoGATTConstants.serviceUUIDString)
-                let advServices = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? [])
-                    + (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? [])
-                let advertisesOurService = advServices.contains(targetSvcUUID)
                 if !advertisesOurService {
                     guard let pendingId = self.pendingPairingMacId,
                           let pendingComp = self.pairedComputers.first(where: { $0.macId == pendingId && $0.platformHint != "macOS" }),
@@ -830,12 +843,21 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
             }
             self.lastConnectAttemptByPeripheralUUID[peripheral.identifier] = now
 
+            if advertisesOurService {
+                self.broadMatchedPeripheralUUIDs.remove(peripheral.identifier)
+            } else {
+                self.broadMatchedPeripheralUUIDs.insert(peripheral.identifier)
+            }
+
             self.peripheralsByMacId[macId] = peripheral
             self.macIdByPeripheralUUID[peripheral.identifier] = macId
             self.connectingStartedAtByMacId[macId] = now
             peripheral.delegate = self
             central.connect(peripheral, options: nil)
-            self.updateLiveState(for: macId) { $0.statusMessage = "发现 \(comp.macName)，正在建立加密链路..." }
+            let connectText = advertisesOurService
+                ? "发现 \(comp.macName) 服务广播，正在建立加密链路..."
+                : "发现 \(comp.macName)（未含服务 UUID），正在尝试建链..."
+            self.updateLiveState(for: macId) { $0.statusMessage = connectText }
         }
     }
 
