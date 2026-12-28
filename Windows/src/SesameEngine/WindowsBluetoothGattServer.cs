@@ -15,6 +15,7 @@ namespace SesameEngine;
 public sealed class WindowsBluetoothGattServer : IDisposable
 {
     private readonly object _gate = new();
+    private readonly SemaphoreSlim _serviceGate = new(1, 1);
     private readonly RssiFilter _rssiFilter = new(
         medianWindowSize: 3,
         windowMaxAgeSeconds: 6.5,
@@ -106,7 +107,7 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         }
         else if (!enabled)
         {
-            StopAdvertisingAndTimers();
+            await StopAdvertisingAndTimersAsync();
         }
         EmitDiagnostics();
     }
@@ -177,7 +178,7 @@ public sealed class WindowsBluetoothGattServer : IDisposable
             }
             if (connChange is bool c) CompanionConnectionChanged?.Invoke(c);
             BluetoothHealthChanged?.Invoke(BluetoothHealthReason.PoweredOff);
-            StopAdvertisingAndTimers();
+            await StopAdvertisingAndTimersAsync();
         }
         else
         {
@@ -357,8 +358,13 @@ public sealed class WindowsBluetoothGattServer : IDisposable
 
     private async Task EnsureServiceAndAdvertisingAsync()
     {
+        await _serviceGate.WaitAsync();
         try
         {
+            bool enabled;
+            lock (_gate) enabled = _isEnabled;
+            if (!enabled) return;
+
             if (_serviceProvider is null)
             {
                 var createResult = await GattServiceProvider.CreateAsync(SuoGattConstants.ServiceUuid);
@@ -426,6 +432,13 @@ public sealed class WindowsBluetoothGattServer : IDisposable
                 _lastCommunicationError = null;
             }
 
+            lock (_gate) enabled = _isEnabled;
+            if (!enabled)
+            {
+                TeardownServiceProviderLocked();
+                return;
+            }
+
             if (_serviceProvider.AdvertisementStatus != GattServiceProviderAdvertisementStatus.Started)
             {
                 var advParams = new GattServiceProviderAdvertisingParameters
@@ -442,6 +455,10 @@ public sealed class WindowsBluetoothGattServer : IDisposable
             _lastCommunicationError = $"启动 BLE 服务异常：{ex.Message}";
             _lastCommunicationErrorAt = DateTimeOffset.UtcNow;
         }
+        finally
+        {
+            _serviceGate.Release();
+        }
     }
 
     private void OnAdvertisementStatusChanged(GattServiceProvider sender, GattServiceProviderAdvertisementStatusChangedEventArgs args)
@@ -457,6 +474,10 @@ public sealed class WindowsBluetoothGattServer : IDisposable
 
     private void OnChallengeSubscribedClientsChanged(GattLocalCharacteristic sender, object args)
     {
+        bool enabled;
+        lock (_gate) enabled = _isEnabled;
+        if (!enabled) return;
+
         var clients = sender.SubscribedClients.ToList();
         var currentIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var newlyJoined = new List<(string DeviceId, GattSubscribedClient Client)>();
@@ -529,10 +550,12 @@ public sealed class WindowsBluetoothGattServer : IDisposable
 
             byte[]? encoded = null;
             bool rejectRead;
+            bool serverDisabled;
             lock (_gate)
             {
-                rejectRead = _authTracker.ShouldRejectUnauthorizedRead(clientId, _pendingPairingSecret is not null);
-                if (!rejectRead)
+                serverDisabled = !_isEnabled;
+                rejectRead = !serverDisabled && _authTracker.ShouldRejectUnauthorizedRead(clientId, _pendingPairingSecret is not null);
+                if (!serverDisabled && !rejectRead)
                 {
                     // Always mint a fresh unconsumed challenge on explicit GATT Read so on-demand
                     // phone commands (Remote Lock / Biometric Unlock) never collide with a consumed heartbeat sequence.
@@ -548,6 +571,11 @@ public sealed class WindowsBluetoothGattServer : IDisposable
                     PruneRecentChallengesLocked(now);
                     encoded = pkt.Encode();
                 }
+            }
+            if (serverDisabled)
+            {
+                req.RespondWithProtocolError(GattProtocolError.ReadNotPermitted);
+                return;
             }
             if (rejectRead)
             {
@@ -566,8 +594,16 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         {
             var req = await args.GetRequestAsync();
             if (req is null) return;
-            byte[] payload;
-            lock (_gate) payload = StatusPayload.Encode(_isScreenLocked, _deviceId);
+            byte[]? payload = null;
+            lock (_gate)
+            {
+                if (_isEnabled) payload = StatusPayload.Encode(_isScreenLocked, _deviceId);
+            }
+            if (payload is null)
+            {
+                req.RespondWithProtocolError(GattProtocolError.ReadNotPermitted);
+                return;
+            }
             req.RespondWithValue(payload.AsBuffer());
         }
         catch { }
@@ -580,6 +616,16 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         {
             var req = await args.GetRequestAsync();
             if (req is null) return;
+            bool enabled;
+            lock (_gate) enabled = _isEnabled;
+            if (!enabled)
+            {
+                if (req.Option == GattWriteOption.WriteWithResponse)
+                {
+                    req.RespondWithProtocolError(GattProtocolError.WriteNotPermitted);
+                }
+                return;
+            }
             var reader = DataReader.FromBuffer(req.Value);
             var bytes = new byte[reader.UnconsumedBufferLength];
             reader.ReadBytes(bytes);
@@ -624,20 +670,74 @@ public sealed class WindowsBluetoothGattServer : IDisposable
         _challengeTimer = new Timer(state => { _ = BroadcastFreshChallengeAsync(); }, null, 300, desiredMs);
     }
 
-    private void StopAdvertisingAndTimers()
+    private async Task StopAdvertisingAndTimersAsync()
+    {
+        await _serviceGate.WaitAsync();
+        try
+        {
+            StopAdvertisingAndTimersCore();
+        }
+        finally
+        {
+            _serviceGate.Release();
+        }
+    }
+
+    private void StopAdvertisingAndTimersCore()
     {
         _challengeTimer?.Dispose();
         _challengeTimer = null;
+        TeardownServiceProviderLocked();
+
+        bool? connChange;
+        lock (_gate)
+        {
+            _knownSubscribedIds.Clear();
+            _consumedSequencesByCentral.Clear();
+            _recentChallenges.Clear();
+            _awaitingResponseSinceLastChallenge = false;
+            _consecutiveTimeouts = 0;
+            connChange = SyncConnectionStateLocked();
+        }
+        if (connChange is bool c) CompanionConnectionChanged?.Invoke(c);
+        EmitDiagnostics();
+    }
+
+    private void TeardownServiceProviderLocked()
+    {
         try
         {
-            if (_serviceProvider is not null &&
-                _serviceProvider.AdvertisementStatus == GattServiceProviderAdvertisementStatus.Started)
+            if (_challengeChar is not null)
             {
-                _serviceProvider.StopAdvertising();
+                _challengeChar.ReadRequested -= OnChallengeReadRequested;
+                _challengeChar.SubscribedClientsChanged -= OnChallengeSubscribedClientsChanged;
             }
-            _isAdvertising = false;
+            if (_responseChar is not null)
+            {
+                _responseChar.WriteRequested -= OnResponseWriteRequested;
+            }
+            if (_statusChar is not null)
+            {
+                _statusChar.ReadRequested -= OnStatusReadRequested;
+            }
+            if (_serviceProvider is not null)
+            {
+                _serviceProvider.AdvertisementStatusChanged -= OnAdvertisementStatusChanged;
+                if (_serviceProvider.AdvertisementStatus is GattServiceProviderAdvertisementStatus.Started
+                    or GattServiceProviderAdvertisementStatus.StartedWithoutAllAdvertisementData)
+                {
+                    _serviceProvider.StopAdvertising();
+                }
+            }
         }
         catch { }
+
+        _challengeChar = null;
+        _responseChar = null;
+        _statusChar = null;
+        _serviceProvider = null;
+        _serviceRegistered = false;
+        _isAdvertising = false;
     }
 
     private async Task BroadcastFreshChallengeAsync()
@@ -666,7 +766,11 @@ public sealed class WindowsBluetoothGattServer : IDisposable
             isPairing = _pendingPairingSecret is not null;
             targetIds = _authTracker.ChallengeTargetIds(_knownSubscribedIds, isPairing);
 
-            if (chChar is null || targetIds.Count == 0)
+            if (!_isEnabled)
+            {
+                chChar = null;
+            }
+            else if (chChar is null || targetIds.Count == 0)
             {
                 chChar = null;
             }
@@ -1010,7 +1114,8 @@ public sealed class WindowsBluetoothGattServer : IDisposable
 
     public void Dispose()
     {
-        StopAdvertisingAndTimers();
+        StopAdvertisingAndTimersCore();
+        _serviceGate.Dispose();
         if (_bluetoothRadio is not null)
         {
             _bluetoothRadio.StateChanged -= OnRadioStateChanged;

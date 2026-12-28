@@ -47,6 +47,7 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
     private var responseChar: CBMutableCharacteristic?
     private var statusChar: CBMutableCharacteristic?
     private var serviceRegistered = false
+    private var serviceRegistrationInFlight = false
 
     private var macID: String = ""
     private var activeSecret: Data?
@@ -317,7 +318,10 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
     // MARK: - GATT Setup & Dynamic Challenge Cadence
 
     private func ensureServiceAndAdvertising(on pm: CBPeripheralManager) {
+        guard isServerEnabled else { return }
         if !serviceRegistered {
+            guard !serviceRegistrationInFlight else { return }
+            serviceRegistrationInFlight = true
             pm.removeAllServices()
 
             let chChar = CBMutableCharacteristic(
@@ -351,6 +355,7 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
     }
 
     private func startBLEAdvertising(on pm: CBPeripheralManager) {
+        guard isServerEnabled else { return }
         let shortName = "Suo-\(macID.prefix(4))"
         pm.startAdvertising([
             CBAdvertisementDataLocalNameKey: shortName,
@@ -361,9 +366,26 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
     private func stopAdvertisingAndTimers() {
         challengeTimer?.cancel()
         challengeTimer = nil
-        if let pm = peripheralManager, pm.isAdvertising {
-            pm.stopAdvertising()
+        if let pm = peripheralManager {
+            if pm.isAdvertising {
+                pm.stopAdvertising()
+            }
+            if serviceRegistered || serviceRegistrationInFlight {
+                pm.removeAllServices()
+            }
         }
+        serviceRegistered = false
+        serviceRegistrationInFlight = false
+        challengeChar = nil
+        responseChar = nil
+        statusChar = nil
+        subscribedCentrals.removeAll()
+        consumedSequencesByCentral.removeAll()
+        recentChallenges.removeAll()
+        awaitingResponseSinceLastChallenge = false
+        consecutiveChallengeTimeouts = 0
+        syncReportedConnectionState()
+        emitDiagnostics()
     }
 
     private func rescheduleChallengeTimer() {
@@ -393,12 +415,15 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
             emitPairingState(.failed("二维码已过期，请重新生成"))
         }
 
-        // Self-heal BLE advertising if macOS bluetoothd silently stopped it after sleep/disconnect
-        if let pm = peripheralManager, pm.state == .poweredOn, isServerEnabled, serviceRegistered, !pm.isAdvertising {
+        guard isServerEnabled else { return }
+
+        let targets = activeSubscribedCentrals()
+        // Self-heal BLE advertising if macOS bluetoothd silently stopped it while waiting for a phone or pairing
+        if let pm = peripheralManager, pm.state == .poweredOn, serviceRegistered,
+           !pm.isAdvertising, (targets.isEmpty || pendingPairingSecret != nil) {
             startBLEAdvertising(on: pm)
         }
 
-        let targets = activeSubscribedCentrals()
         guard let pm = peripheralManager, pm.state == .poweredOn,
               let chChar = challengeChar,
               !targets.isEmpty else {
@@ -474,6 +499,8 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
             ensureServiceAndAdvertising(on: peripheral)
             rescheduleChallengeTimer()
         } else if state != .poweredOn {
+            serviceRegistered = false
+            serviceRegistrationInFlight = false
             subscribedCentrals.removeAll()
             consumedSequencesByCentral.removeAll()
             syncReportedConnectionState()
@@ -490,23 +517,29 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
     }
 
     public func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
+        serviceRegistrationInFlight = false
         if let error {
+            serviceRegistered = false
             lastCommunicationError = "GATT 服务注册失败：\(error.localizedDescription)"
             lastCommunicationErrorAt = Date()
             emitPairingState(.failed("配对服务初始化失败，请重试"))
             emitDiagnostics()
             return
         }
+        guard isServerEnabled else {
+            peripheral.removeAllServices()
+            serviceRegistered = false
+            emitDiagnostics()
+            return
+        }
         serviceRegistered = true
         lastCommunicationError = nil
-        if isServerEnabled {
-            startBLEAdvertising(on: peripheral)
-        }
+        startBLEAdvertising(on: peripheral)
         emitDiagnostics()
     }
 
     public func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
-        guard characteristic.uuid == Self.challengeCharUUID else { return }
+        guard isServerEnabled, characteristic.uuid == Self.challengeCharUUID else { return }
         let isPairing = (pendingPairingSecret != nil)
         subscribedCentrals[central.identifier] = central
         syncReportedConnectionState()
@@ -545,6 +578,10 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
     }
 
     public func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
+        guard isServerEnabled else {
+            peripheral.respond(to: request, withResult: .readNotPermitted)
+            return
+        }
         if request.characteristic.uuid == Self.challengeCharUUID {
             if authTracker.shouldRejectUnauthorizedRead(
                 from: request.central.identifier,
@@ -575,6 +612,12 @@ public final class SuoCompanionGATTServer: NSObject, CBPeripheralManagerDelegate
     }
 
     public func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+        guard isServerEnabled else {
+            for req in requests {
+                peripheral.respond(to: req, withResult: .writeNotPermitted)
+            }
+            return
+        }
         for req in requests {
             guard req.characteristic.uuid == Self.responseCharUUID,
                   let data = req.value else {
