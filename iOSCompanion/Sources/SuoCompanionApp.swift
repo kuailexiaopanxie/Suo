@@ -37,7 +37,7 @@ struct ContentView: View {
     private var activeComputer: PairedComputerCredential? { client.selectedComputer }
     private var activeLive: ComputerLiveState { client.selectedLiveState }
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.16"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.17"
     }
 
     var body: some View {
