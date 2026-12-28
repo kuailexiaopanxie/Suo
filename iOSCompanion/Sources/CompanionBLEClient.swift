@@ -103,6 +103,7 @@ final class CompanionBLEClient: NSObject, ObservableObject {
     @Published private(set) var liveStates: [String: ComputerLiveState] = [:]
     @Published private(set) var bluetoothState: CBManagerState = .unknown
     @Published private(set) var globalStatusMessage: String = "打开电脑端「芝麻开门」生成暗号码后扫码认主"
+    @Published private(set) var lastScanAlertMessage: String?
 
     @Published var customDeviceName: String {
         didSet {
@@ -140,6 +141,9 @@ final class CompanionBLEClient: NSObject, ObservableObject {
     private var burstSamplesByMacId: [String: [Int]] = [:]
     private var burstTaskByMacId: [String: Task<Void, Never>] = [:]
     private var burstSafetyTaskByMacId: [String: Task<Void, Never>] = [:]
+    private var isBroadFallbackScanActive: Bool = false
+    private var broadFallbackTimerTask: Task<Void, Never>?
+    private var lastConnectAttemptByPeripheralUUID: [UUID: Date] = [:]
     private let motionMonitor = IOSDeviceMotionMonitor()
     private var watchdogTimer: Timer?
 
@@ -193,11 +197,15 @@ final class CompanionBLEClient: NSObject, ObservableObject {
 
     func applyScannedQRCode(_ qrText: String) -> Bool {
         guard let payload = QRPairingPayload.decode(from: qrText) else {
-            globalStatusMessage = "暗号码格式无效，请扫描电脑端「芝麻开门」生成的二维码"
+            let msg = "暗号码格式无效，请扫描电脑端「芝麻开门」生成的二维码"
+            globalStatusMessage = msg
+            setScanAlert(msg)
             return false
         }
         guard !payload.isExpired() else {
-            globalStatusMessage = "二维码已过期，请在电脑端点击重新生成"
+            let msg = "二维码已过期（请检查电脑与手机系统时间），请重新生成"
+            globalStatusMessage = msg
+            setScanAlert(msg)
             return false
         }
 
@@ -218,24 +226,79 @@ final class CompanionBLEClient: NSObject, ObservableObject {
             selectedComputerId = credential.macId
             pendingPairingMacId = credential.macId
             pendingPairingStartedAt = Date()
+            lastScanAlertMessage = nil
             wrongPeripheralsByMacId.removeValue(forKey: credential.macId)
+            clearStaleDiscoveryCaches()
             var flags = pendingFlagsByMacId[credential.macId] ?? []
             flags.insert(.pairingConfirm)
             pendingFlagsByMacId[credential.macId] = flags
 
             updateLiveState(for: credential.macId) { state in
-                state.statusMessage = "扫码成功！正在连接 \(payload.macName) 完成安全握手..."
+                state.isConnected = false
+                state.statusMessage = "扫码成功！正在搜索 \(payload.macName)..."
             }
-            globalStatusMessage = "扫码成功，正在连接 \(payload.macName)..."
+            globalStatusMessage = "扫码成功，正在搜索 \(payload.macName)..."
 
-            // Force fresh reconnect to this computer so it immediately receives pairingConfirm
+            // Force fresh reconnect and fresh CoreBluetooth scan (resets AllowDuplicates deduplication cache)
             disconnect(macId: credential.macId)
-            ensureAllConnectionsAndScan()
+            stopBroadFallbackScan()
+            ensureAllConnectionsAndScan(forceRestartScan: true)
+
+            // Windows BT drivers occasionally omit 128-bit UUID from primary 31-byte ADV packets.
+            // If not found via service-filtered scan within 3.5s while foreground, fall back to hostname-matched broad scan.
+            if hint != "macOS" {
+                let targetId = credential.macId
+                let targetName = credential.macName
+                broadFallbackTimerTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 3_500_000_000)
+                    guard !Task.isCancelled,
+                          let self,
+                          self.pendingPairingMacId == targetId,
+                          self.peripheralsByMacId[targetId]?.state != .connected,
+                          self.peripheralsByMacId[targetId]?.state != .connecting,
+                          UIApplication.shared.applicationState == .active else {
+                        return
+                    }
+                    self.isBroadFallbackScanActive = true
+                    self.updateLiveState(for: targetId) {
+                        $0.statusMessage = "正在深度搜索 \(targetName)（请保持电脑蓝牙开启）..."
+                    }
+                    self.ensureAllConnectionsAndScan(forceRestartScan: true)
+                }
+            }
             return true
         } catch {
-            globalStatusMessage = "保存安全凭据失败：\(error.localizedDescription)"
+            let msg = "保存安全凭据失败：\(error.localizedDescription)"
+            globalStatusMessage = msg
+            setScanAlert(msg)
             return false
         }
+    }
+
+    private func setScanAlert(_ message: String) {
+        lastScanAlertMessage = message
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            if self?.lastScanAlertMessage == message {
+                self?.lastScanAlertMessage = nil
+            }
+        }
+    }
+
+    private func clearStaleDiscoveryCaches() {
+        var activeVerifiedUUIDs: Set<UUID> = []
+        for (macId, p) in peripheralsByMacId where p.state == .connected && identityVerifiedByMacId[macId] == true {
+            activeVerifiedUUIDs.insert(p.identifier)
+        }
+        knownRemoteMacIdByPeripheralUUID = knownRemoteMacIdByPeripheralUUID.filter { activeVerifiedUUIDs.contains($0.key) }
+        macIdByPeripheralUUID = macIdByPeripheralUUID.filter { activeVerifiedUUIDs.contains($0.key) }
+        lastConnectAttemptByPeripheralUUID.removeAll()
+    }
+
+    private func stopBroadFallbackScan() {
+        broadFallbackTimerTask?.cancel()
+        broadFallbackTimerTask = nil
+        isBroadFallbackScanActive = false
     }
 
     func unpairComputer(macId: String) {
@@ -248,12 +311,17 @@ final class CompanionBLEClient: NSObject, ObservableObject {
         liveStates.removeValue(forKey: macId)
         latestChallenges.removeValue(forKey: macId)
         pendingFlagsByMacId.removeValue(forKey: macId)
-        if pendingPairingMacId == macId { pendingPairingMacId = nil }
+        wrongPeripheralsByMacId.removeValue(forKey: macId)
+        if pendingPairingMacId == macId {
+            pendingPairingMacId = nil
+            stopBroadFallbackScan()
+        }
+        clearStaleDiscoveryCaches()
         if selectedComputerId == macId {
             selectedComputerId = pairedComputers.first?.macId
         }
         globalStatusMessage = pairedComputers.isEmpty ? "已解除认主并销毁密钥" : "已解除该电脑认主"
-        ensureAllConnectionsAndScan()
+        ensureAllConnectionsAndScan(forceRestartScan: true)
     }
 
     /// Evaluates iPhone Face ID and dispatches an HMAC-SHA256 signed unlock authorization to the selected computer.
@@ -302,11 +370,39 @@ final class CompanionBLEClient: NSObject, ObservableObject {
 
     // MARK: - Multi-Computer BLE Lifecycle
 
-    func ensureAllConnectionsAndScan() {
+    func ensureAllConnectionsAndScan(forceRestartScan: Bool = false) {
         guard centralManager.state == .poweredOn else { return }
         guard !pairedComputers.isEmpty else {
             centralManager.stopScan()
+            stopBroadFallbackScan()
             return
+        }
+
+        let serviceUUIDs = Array(Set(pairedComputers.map { CBUUID(string: $0.serviceUUID) }))
+
+        // Catch peripherals already connected to iOS at the OS Bluetooth layer (e.g. paired Windows PCs)
+        // which may not appear in scanForPeripherals results while connected.
+        let osConnected = centralManager.retrieveConnectedPeripherals(withServices: serviceUUIDs)
+        for p in osConnected {
+            let alreadyLive = peripheralsByMacId.contains { (id, existing) in
+                existing.identifier == p.identifier && existing.state == .connected && identityVerifiedByMacId[id] == true
+            }
+            if alreadyLive { continue }
+            guard let macId = resolveMacId(for: p),
+                  let comp = pairedComputers.first(where: { $0.macId == macId }) else {
+                continue
+            }
+            if let existing = peripheralsByMacId[macId],
+               existing.identifier == p.identifier,
+               existing.state == .connected || existing.state == .connecting {
+                continue
+            }
+            peripheralsByMacId[macId] = p
+            macIdByPeripheralUUID[p.identifier] = macId
+            connectingStartedAtByMacId[macId] = Date()
+            p.delegate = self
+            centralManager.connect(p, options: nil)
+            updateLiveState(for: macId) { $0.statusMessage = "发现已连蓝牙 \(comp.macName)，正在建立加密链路..." }
         }
 
         var needsScan = false
@@ -331,15 +427,25 @@ final class CompanionBLEClient: NSObject, ObservableObject {
         }
 
         if needsScan {
-            let serviceUUIDs = Array(Set(pairedComputers.map { CBUUID(string: $0.serviceUUID) }))
+            if forceRestartScan && centralManager.isScanning {
+                centralManager.stopScan()
+            }
             if !centralManager.isScanning {
+                let isPairingActive = (pendingPairingMacId != nil)
+                let useBroadScan = isBroadFallbackScanActive
+                    && isPairingActive
+                    && UIApplication.shared.applicationState == .active
+                if !useBroadScan {
+                    isBroadFallbackScanActive = false
+                }
                 centralManager.scanForPeripherals(
-                    withServices: serviceUUIDs,
-                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+                    withServices: useBroadScan ? nil : serviceUUIDs,
+                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: isPairingActive]
                 )
             }
         } else {
             centralManager.stopScan()
+            stopBroadFallbackScan()
         }
         startWatchdogIfNeeded()
     }
@@ -533,6 +639,9 @@ final class CompanionBLEClient: NSObject, ObservableObject {
 
         if flags.contains(.pairingConfirm), pendingPairingMacId == macId {
             pendingPairingMacId = nil
+            stopBroadFallbackScan()
+            // Drop back to low-power service-filtered scan (or stop if all computers are connected)
+            ensureAllConnectionsAndScan(forceRestartScan: true)
         }
 
         updateLiveState(for: macId) { state in
@@ -663,18 +772,44 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
         rssi RSSI: NSNumber
     ) {
         Task { @MainActor in
+            let advName = ((advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if self.isBroadFallbackScanActive {
+                let targetSvcUUID = CBUUID(string: SuoGATTConstants.serviceUUIDString)
+                let advServices = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? [])
+                    + (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? [])
+                let advertisesOurService = advServices.contains(targetSvcUUID)
+                if !advertisesOurService {
+                    guard let pendingId = self.pendingPairingMacId,
+                          let pendingComp = self.pairedComputers.first(where: { $0.macId == pendingId && $0.platformHint != "macOS" }),
+                          self.wrongPeripheralsByMacId[pendingId]?.contains(peripheral.identifier) != true else {
+                        return
+                    }
+                    let targetName = pendingComp.macName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let nameMatches = !advName.isEmpty && !targetName.isEmpty && (
+                        advName.caseInsensitiveCompare(targetName) == .orderedSame
+                        || (advName.count >= 4 && targetName.localizedCaseInsensitiveContains(advName))
+                        || (targetName.count >= 4 && advName.localizedCaseInsensitiveContains(targetName))
+                    )
+                    guard nameMatches else { return }
+                }
+            }
+
             guard let macId = self.resolveMacId(for: peripheral, advertisementData: advertisementData),
                   let comp = self.pairedComputers.first(where: { $0.macId == macId }) else {
                 return
             }
-            let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
             let isExplicitMacMatch = advName == "Suo-\(macId.prefix(4))"
 
-            // Prevent two different paired computer slots from connecting to the same BLE peripheral simultaneously
+            // Prevent two different paired computer slots from connecting to the same BLE peripheral simultaneously,
+            // while allowing a freshly scanned pending computer to take over a stale non-verified slot (e.g. reinstalled Windows).
             if let conflictingMacId = self.peripheralsByMacId.first(where: {
                 $0.key != macId && $0.value.identifier == peripheral.identifier
             })?.key {
-                if isExplicitMacMatch {
+                let conflictIsLive = (self.peripheralsByMacId[conflictingMacId]?.state == .connected)
+                    && (self.identityVerifiedByMacId[conflictingMacId] == true)
+                if isExplicitMacMatch || (macId == self.pendingPairingMacId && !conflictIsLive) {
                     self.disconnect(macId: conflictingMacId)
                 } else {
                     return
@@ -687,9 +822,17 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
                 return
             }
 
+            // Throttle repeated AllowDuplicates discoveries for the same peripheral
+            let now = Date()
+            if let lastTry = self.lastConnectAttemptByPeripheralUUID[peripheral.identifier],
+               now.timeIntervalSince(lastTry) < 2.5 {
+                return
+            }
+            self.lastConnectAttemptByPeripheralUUID[peripheral.identifier] = now
+
             self.peripheralsByMacId[macId] = peripheral
             self.macIdByPeripheralUUID[peripheral.identifier] = macId
-            self.connectingStartedAtByMacId[macId] = Date()
+            self.connectingStartedAtByMacId[macId] = now
             peripheral.delegate = self
             central.connect(peripheral, options: nil)
             self.updateLiveState(for: macId) { $0.statusMessage = "发现 \(comp.macName)，正在建立加密链路..." }
@@ -792,6 +935,7 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
             self.lastChallengeReceivedAtByMacId.removeValue(forKey: macId)
             self.didProbeSilenceByMacId[macId] = false
             self.serviceRediscoverAttemptsByMacId[macId] = 0
+            self.identityVerifiedByMacId.removeValue(forKey: macId)
 
             self.updateLiveState(for: macId) {
                 $0.isConnected = false

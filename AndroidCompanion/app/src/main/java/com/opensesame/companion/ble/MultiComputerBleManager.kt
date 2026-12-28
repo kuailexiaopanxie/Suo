@@ -328,6 +328,12 @@ class MultiComputerBleManager(context: Context) {
             pendingPairingMacId = cred.macId
             pendingPairingStartedAtMs = System.currentTimeMillis()
             wrongAddressesByMacId.remove(cred.macId)
+            // Keep only actively connected & verified address mappings so a reinstalled Windows PC with a new DeviceId is never ignored
+            val activeAddrs = sessionsByMacId.values
+                .filter { it.isConnected && it.identityVerified }
+                .map { it.deviceAddress.uppercase() }
+                .toSet()
+            knownMacIdByAddress.entries.removeAll { it.key !in activeAddrs }
             // Flush Android's cached GATT handles before disconnecting so freshly restarted desktop servers pair immediately
             sessionsByMacId[cred.macId]?.gatt?.let { refreshGattCache(it) }
             disconnectSession(cred.macId)
@@ -469,13 +475,15 @@ class MultiComputerBleManager(context: Context) {
         val comp = _uiState.value.pairedComputers.firstOrNull { it.macId == macId } ?: return
         val isExplicitMacMatch = advName == "Suo-${macId.take(4)}"
 
-        // Prevent two paired computer slots from opening simultaneous GATT links to the same BLE address
-        val conflictingMacId = sessionsByMacId.values.firstOrNull {
+        // Prevent two paired computer slots from opening simultaneous GATT links to the same BLE address,
+        // while allowing a freshly scanned pending computer to take over a stale unverified slot (e.g. reinstalled Windows).
+        val conflictingSession = sessionsByMacId.values.firstOrNull {
             it.macId != macId && it.deviceAddress.equals(device.address, ignoreCase = true)
-        }?.macId
-        if (conflictingMacId != null) {
-            if (isExplicitMacMatch) {
-                disconnectSession(conflictingMacId)
+        }
+        if (conflictingSession != null) {
+            val conflictIsLive = conflictingSession.isConnected && conflictingSession.identityVerified
+            if (isExplicitMacMatch || (macId == pendingPairingMacId && !conflictIsLive)) {
+                disconnectSession(conflictingSession.macId)
             } else {
                 return
             }

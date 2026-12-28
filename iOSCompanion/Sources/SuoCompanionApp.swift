@@ -279,6 +279,9 @@ struct ContentView: View {
     }
 
     private var heroSubtitle: String {
+        if let alert = client.lastScanAlertMessage, !alert.isEmpty {
+            return alert
+        }
         guard activeComputer != nil else {
             return client.globalStatusMessage
         }
@@ -286,6 +289,10 @@ struct ContentView: View {
             return "请开启 iPhone 蓝牙以恢复后台守候"
         }
         if !activeLive.isConnected {
+            let msg = activeLive.statusMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !msg.isEmpty && !msg.hasPrefix("已断开") && !msg.hasPrefix("等待靠近") {
+                return msg
+            }
             return "已超出蓝牙范围 · 靠近后自动重连"
         }
         let rssiPart = activeLive.lastRSSI.map { "信号 \($0) dBm" } ?? "身份校验中"
