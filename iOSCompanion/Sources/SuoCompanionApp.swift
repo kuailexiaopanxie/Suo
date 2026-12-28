@@ -56,17 +56,21 @@ struct ContentView: View {
                             .foregroundStyle(mutedColor.opacity(0.85))
                     }
                     Spacer()
-                    Button {
-                        showQRScanner = true
-                    } label: {
-                        Image(systemName: "qrcode.viewfinder")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(inkColor)
-                            .frame(width: 40, height: 40)
-                            .background(surfaceColor, in: Circle())
-                            .overlay(Circle().stroke(borderColor, lineWidth: 1))
+                    if activeComputer != nil {
+                        Button {
+                            showQRScanner = true
+                        } label: {
+                            Image(systemName: "qrcode.viewfinder")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(inkColor)
+                                .frame(width: 40, height: 40)
+                                .background(surfaceColor, in: Circle())
+                                .overlay(Circle().stroke(borderColor, lineWidth: 1))
+                        }
+                        .buttonStyle(SesameTactileButtonStyle())
                     }
                 }
+                .frame(minHeight: 40)
                 .padding(.horizontal, 24)
                 .padding(.top, 14)
 
@@ -98,6 +102,7 @@ struct ContentView: View {
                                         Capsule().stroke(selected ? borderColor : borderColor.opacity(0.5), lineWidth: 1)
                                     )
                                 }
+                                .buttonStyle(SesameTactileButtonStyle())
                             }
                         }
                         .padding(.horizontal, 24)
@@ -186,6 +191,7 @@ struct ContentView: View {
                                 .padding(.vertical, 15)
                                 .background(inkColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                             }
+                            .buttonStyle(SesameTactileButtonStyle())
                             .disabled(!activeLive.isConnected)
                             .opacity(activeLive.isConnected ? 1.0 : 0.45)
                         }
@@ -205,6 +211,7 @@ struct ContentView: View {
                                             .stroke(inkColor, lineWidth: 1.5)
                                     )
                             }
+                            .buttonStyle(SesameTactileButtonStyle())
                         }
 
                         HStack(spacing: 16) {
@@ -212,6 +219,7 @@ struct ContentView: View {
                                 nameDraft = client.customDeviceName
                                 showNameEditor = true
                             }
+                            .buttonStyle(.plain)
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(mutedColor)
 
@@ -220,6 +228,7 @@ struct ContentView: View {
                             Button("添加电脑") {
                                 showQRScanner = true
                             }
+                            .buttonStyle(.plain)
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(mutedColor)
 
@@ -228,6 +237,7 @@ struct ContentView: View {
                             Button("解除认主") {
                                 client.unpairComputer(macId: comp.macId)
                             }
+                            .buttonStyle(.plain)
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(terracotta)
                         }
@@ -247,6 +257,7 @@ struct ContentView: View {
                             .padding(.vertical, 15)
                             .background(inkColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         }
+                        .buttonStyle(SesameTactileButtonStyle())
                     }
 
                     Text("支持同时守护多台 Mac 与 Windows · 密码永不离开电脑")
@@ -373,6 +384,16 @@ struct iOSSesameSeedGlyph: View {
             }
         }
         .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+private struct SesameTactileButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape(Rectangle())
+            .scaleEffect(configuration.isPressed ? 0.975 : 1.0)
+            .opacity(configuration.isPressed ? 0.84 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 
