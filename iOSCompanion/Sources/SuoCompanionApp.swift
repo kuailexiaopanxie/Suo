@@ -8,7 +8,7 @@ struct SuoCompanionApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(client: client)
-                .onChange(of: scenePhase) { _, newPhase in
+                .onChangeCompat(of: scenePhase) { newPhase in
                     if newPhase == .active {
                         client.handleAppDidBecomeActive()
                     }
@@ -270,14 +270,11 @@ struct ContentView: View {
                 }
             )
         }
-        .alert("设置本机展示名称", isPresented: $showNameEditor) {
-            TextField("例如：小螃蟹", text: $nameDraft)
-            Button("保存") {
-                client.customDeviceName = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("iOS 16+ 默认隐藏系统设备名，填写后将同步显示在 Mac 与 Windows 端「芝麻开门」中。")
+        .deviceNameEditor(
+            isPresented: $showNameEditor,
+            draft: $nameDraft
+        ) { savedName in
+            client.customDeviceName = savedName
         }
     }
 
@@ -369,5 +366,65 @@ struct iOSSesameSeedGlyph: View {
             }
         }
         .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func onChangeCompat<V: Equatable>(of value: V, perform action: @escaping (V) -> Void) -> some View {
+        if #available(iOS 17.0, *) {
+            self.onChange(of: value) { _, newValue in
+                action(newValue)
+            }
+        } else {
+            self.onChange(of: value, perform: action)
+        }
+    }
+
+    @ViewBuilder
+    func deviceNameEditor(
+        isPresented: Binding<Bool>,
+        draft: Binding<String>,
+        onSave: @escaping (String) -> Void
+    ) -> some View {
+        if #available(iOS 16.0, *) {
+            self.alert("设置本机展示名称", isPresented: isPresented) {
+                TextField("例如：小螃蟹", text: draft)
+                Button("保存") {
+                    onSave(draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("iOS 16+ 默认隐藏系统设备名，填写后将同步显示在 Mac 与 Windows 端「芝麻开门」中。")
+            }
+        } else {
+            self.sheet(isPresented: isPresented) {
+                NavigationView {
+                    Form {
+                        Section(
+                            footer: Text("填写后将同步显示在 Mac 与 Windows 端「芝麻开门」中，留空则使用系统设备名称。")
+                        ) {
+                            TextField("例如：小螃蟹", text: draft)
+                        }
+                    }
+                    .navigationTitle("设置本机展示名称")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("取消") {
+                                isPresented.wrappedValue = false
+                            }
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("保存") {
+                                onSave(draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines))
+                                isPresented.wrappedValue = false
+                            }
+                        }
+                    }
+                }
+                .navigationViewStyle(.stack)
+            }
+        }
     }
 }

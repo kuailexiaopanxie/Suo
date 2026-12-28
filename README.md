@@ -3,7 +3,7 @@
 [![Release](https://img.shields.io/github/v/release/kuailexiaopanxie/Suo?label=Release)](https://github.com/kuailexiaopanxie/Suo/releases/latest)
 [![Build](https://github.com/kuailexiaopanxie/Suo/actions/workflows/build-and-release.yml/badge.svg)](https://github.com/kuailexiaopanxie/Suo/actions/workflows/build-and-release.yml)
 
-跨平台纯本地加密近场自动锁屏 / 解锁工具，支持 **macOS 14+（Apple Silicon）**、**Windows 10/11 笔记本（x64）** 与 **Android 10+ / iOS 17+** 手机伴侣端。
+跨平台纯本地加密近场自动锁屏 / 解锁工具，支持 **macOS 14+（Apple Silicon）**、**Windows 10/11 笔记本（x64）** 与 **Android 10+ / iOS 15+** 手机伴侣端。
 
 电脑端以**拱门**为徽标（`芝麻开门`），手机伴侣端以**黑芝麻**为徽标（`芝麻`）：**人走自动关门锁屏，回来自动芝麻开门**。彻底解耦 iCloud 与一切云账号，支持一台手机同时守护多台 MacBook 与 Windows 笔记本。
 
@@ -18,7 +18,7 @@
 | **macOS 14+（Apple Silicon M 芯片）** | `OpenSesame-macOS-arm64.dmg` / `.zip` | 原生极简菜单栏应用，内置 SHA-256 一键自动更新 |
 | **Windows 10/11 笔记本（x64）** | `OpenSesame-Setup-x64.exe` / `.zip` | 标准中文图形化安装向导（可选 **模式 A 全自动解锁** / **模式 B 轻量守护**，支持系统一键卸载与静默更新），另附免安装便携 `.zip` |
 | **Android 10+ 伴侣端「芝麻」** | `OpenSesame-Android.apk` | 直接安装，免谷歌服务框架，支持离线扫码、后台防杀保活与一键更新 |
-| **iPhone 伴侣端「芝麻」（iOS 17+）** | 源码目录 `iOSCompanion/` | 使用 Xcode 连接 iPhone 按 `⌘R` 安装 |
+| **iPhone 伴侣端「芝麻」（iOS 15+）** | 源码目录 `iOSCompanion/` | 使用 Xcode 连接 iPhone 按 `⌘R` 安装 |
 
 ---
 
@@ -65,7 +65,7 @@
 3. 国产机型（小米 / 华为 / OPPO / vivo 等）强烈建议在 App 内点击 **「后台防杀保活 → 去开启」**（忽略电池优化），确保锁屏揣兜不断连；
 4. 顶部随时可点 **「+ 添加电脑」** 同时守护多台 Mac 与 Windows 设备。
 
-### 4. iPhone 伴侣端「芝麻」（iOS 17+）
+### 4. iPhone 伴侣端「芝麻」（iOS 15+）
 1. 在安装有 **Xcode 15/16+** 的 Mac 上打开 `iOSCompanion/SuoCompanion.xcodeproj`；
 2. 在 `Signing & Capabilities` 选择你的个人 Apple ID（Personal Team），按需修改 Bundle Identifier；
 3. 数据线连接 iPhone，选择真机目标按 `⌘R` 安装，打开扫码认主即可（已有电脑时点右上角「添加电脑」可同时守护多台电脑）。
