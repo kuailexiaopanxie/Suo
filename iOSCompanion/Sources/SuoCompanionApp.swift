@@ -165,9 +165,25 @@ struct ContentView: View {
 
                         Text(heroSubtitle)
                             .font(.system(size: 13, design: .monospaced))
-                            .foregroundStyle(mutedColor)
+                            .foregroundStyle(client.bluetoothState == .unauthorized ? terracotta : mutedColor)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 24)
+
+                        if client.bluetoothState == .unauthorized {
+                            Button {
+                                client.openAppSettings()
+                            } label: {
+                                Text("前往系统设置开启蓝牙权限")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(terracotta)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(surfaceColor, in: Capsule())
+                                    .overlay(Capsule().stroke(terracotta.opacity(0.45), lineWidth: 1))
+                            }
+                            .buttonStyle(SesameTactileButtonStyle())
+                            .padding(.top, 4)
+                        }
                     }
                 }
 
@@ -293,11 +309,11 @@ struct ContentView: View {
         if let alert = client.lastScanAlertMessage, !alert.isEmpty {
             return alert
         }
+        if let btIssue = client.bluetoothIssueMessage {
+            return btIssue
+        }
         guard activeComputer != nil else {
             return client.globalStatusMessage
-        }
-        if client.bluetoothState != .poweredOn && client.bluetoothState != .unknown {
-            return "请开启 iPhone 蓝牙以恢复后台守候"
         }
         if !activeLive.isConnected {
             let msg = activeLive.statusMessage.trimmingCharacters(in: .whitespacesAndNewlines)

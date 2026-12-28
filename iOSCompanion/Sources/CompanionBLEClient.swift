@@ -196,6 +196,28 @@ final class CompanionBLEClient: NSObject, ObservableObject {
     var isConnectedToSelected: Bool { selectedLiveState.isConnected }
     var isSelectedLocked: Bool { selectedLiveState.isLocked }
 
+    var bluetoothIssueMessage: String? {
+        switch bluetoothState {
+        case .poweredOn, .unknown:
+            return nil
+        case .unauthorized:
+            return "未授予「芝麻」蓝牙权限，请前往系统设置开启"
+        case .poweredOff:
+            return "iPhone 蓝牙已关闭，请先开启系统蓝牙"
+        case .resetting:
+            return "蓝牙模块正在重置，请稍候..."
+        case .unsupported:
+            return "当前设备不支持低功耗蓝牙"
+        @unknown default:
+            return "蓝牙状态异常，请检查系统蓝牙设置"
+        }
+    }
+
+    func openAppSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
+    }
+
     func applyScannedQRCode(_ qrText: String) -> Bool {
         guard let payload = QRPairingPayload.decode(from: qrText) else {
             let msg = "暗号码格式无效，请扫描电脑端「芝麻开门」生成的二维码"
@@ -765,10 +787,11 @@ extension CompanionBLEClient: CBCentralManagerDelegate, CBPeripheralDelegate {
             if newState == .poweredOn {
                 self.ensureAllConnectionsAndScan()
             } else {
+                let issueMsg = self.bluetoothIssueMessage ?? "请检查系统蓝牙设置"
                 for comp in self.pairedComputers {
                     self.updateLiveState(for: comp.macId) {
                         $0.isConnected = false
-                        $0.statusMessage = "请开启 iPhone 蓝牙"
+                        $0.statusMessage = issueMsg
                     }
                 }
             }
